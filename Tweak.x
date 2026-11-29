@@ -1,11 +1,10 @@
-// NinebotEnhance iOS v0.7.37 — 九号出行(cn.ninebot.segway) 投屏画面 HUD 叠加
+// NinebotEnhance iOS v0.7.38 — 九号出行(cn.ninebot.segway) 投屏画面 HUD 叠加
 //
-// v0.7.37（用户 2026-11-30 决定测，临时测试版）：自动跳转组加一个测试按钮
-//   “测试跳 NinebotDash（私有 API）”，点一下试两条私有 API 路
-//   （LSApplicationWorkspace openApplicationWithBundleID: /
-//   SBSLaunchApplicationWithIdentifier）按 bundle ID 打开 NinebotDash，
-//   结果弹框 + os_log。NinebotDash v1.4.1 没有 URL Scheme，这两条路都要
-//   entitlement，大概率被拦；测一次就知道。测完再决定要不要做正式开关。
+// v0.7.38（用户 2026-11-30 决定做）：自动跳转组加正式开关“跳转NinebotDash”
+//   （0.7.37 测试版按钮实测：私有 API 跳 NinebotDash 成功，entitlement
+//   没拦住）。两个开关互斥，只能开一个；说明文案补回“两个开关只能开一个。”
+//   跳转逻辑：CarWithin 走 openURL carwithin://；NinebotDash 走私有 API
+//   （LSApplicationWorkspace / SBS，按 bundle ID）。测试按钮删掉。
 //
 // v0.7.36（用户 2026-11-29 决定，额度重置后开工）：设置页新分组“自动跳转”
 //   （默认折叠，跟美化娱乐/导航增强一样），先只放一个开关“跳转Carwithin”
@@ -4650,23 +4649,33 @@ static void MaybeDump(CGImageRef img, int idx) {
     os_log(gLog, "[CAST] 已导出 %{public}s", path.UTF8String);
 }
 
-// ---------------- v0.7.36：自动跳转 CarWithin ----------------
+// ---------------- v0.7.36：自动跳转（v0.7.38 补 NinebotDash） ----------------
 // 检测复用已有的投屏帧钩子（NBPixelBufferConverter 的 NoteFrame）：帧在流 =
 // 九号正在投屏导航。NoteFrame 每帧都跑，这里只认“会话沿”——上一帧超过 10 秒
 // 没来，本帧算新会话开始；每个会话只触发一次跳转。
-// 时序：会话开始 → 3 秒后跳 CarWithin（openURL carwithin://）→ 再 3 秒后
-// exit(0) 清九号后台。跳之前先 beginBackgroundTask 拿后台任务，跳过去后
-// App 退后台也能靠它活着等到自杀那 3 秒；否则跳过去就被挂起、杀不掉。
-// 清后台是必须的一步：仪表一次只能显示一个源，九号投屏不退出 CarPlay 上不去。
-// 跳失败（CarWithin 未装）时不杀 App，免得两边都没了。
+// 时序：会话开始 → 3 秒后跳到所选 App → 再 3 秒后 exit(0) 清九号后台。
+// CarWithin 走 openURL carwithin://；NinebotDash 走私有 API（0.7.37 实测）。
+// 跳之前先 beginBackgroundTask 拿后台任务，跳过去后 App 退后台也能靠它
+// 活着等到自杀那 3 秒；否则跳过去就被挂起、杀不掉。
+// 清后台是必须的一步：仪表一次只能显示一个源，九号投屏不退出所选 App 上不去。
+// 跳失败（目标 App 未装/私有 API 被拦）时不杀 App，免得两边都没了。
 static BOOL NEAutoJumpCarWithinEnabled(void) {
     id v = [[NSUserDefaults standardUserDefaults] objectForKey:@"NEAutoJumpCarWithin"];
     return v ? [v boolValue] : NO; // 默认关
 }
 
+static BOOL NEAutoJumpNinebotDashEnabled(void) {
+    id v = [[NSUserDefaults standardUserDefaults] objectForKey:@"NEAutoJumpNinebotDash"];
+    return v ? [v boolValue] : NO; // 默认关
+}
+
 static void NEAutoJumpFire(void) {
-    // 在主队列跑。先复核开关与投屏仍在推（3 秒内开关被关、或投屏已停，就不跳）。
-    if (!NEAutoJumpCarWithinEnabled()) return;
+    // 在主队列跑。先定目标（两个开关互斥，但万一都开着 CarWithin 优先），
+    // 再复核开关与投屏仍在推（3 秒内开关被关、或投屏已停，就不跳）。
+    NSInteger target = 0; // 1 = CarWithin，2 = NinebotDash
+    if (NEAutoJumpCarWithinEnabled()) target = 1;
+    else if (NEAutoJumpNinebotDashEnabled()) target = 2;
+    if (target == 0) return;
     CFAbsoluteTime lastFrame;
     [gLock lock];
     lastFrame = gJumpLastFrameAt;
@@ -4682,30 +4691,50 @@ static void NEAutoJumpFire(void) {
                 exit(0);
             }];
     }
-    NSURL *url = [NSURL URLWithString:@"carwithin://"];
-    [[UIApplication sharedApplication] openURL:url
-                                       options:@{}
-                             completionHandler:^(BOOL success) {
-        if (!success) {
-            os_log(gLog, "[JUMP] 跳 CarWithin 失败（未安装？），不清除后台");
+    if (target == 1) {
+        NSURL *url = [NSURL URLWithString:@"carwithin://"];
+        [[UIApplication sharedApplication] openURL:url
+                                           options:@{}
+                                 completionHandler:^(BOOL success) {
+            if (!success) {
+                os_log(gLog, "[JUMP] 跳 CarWithin 失败（未安装？），不清除后台");
+                if (gJumpBgTask != UIBackgroundTaskInvalid) {
+                    [[UIApplication sharedApplication] endBackgroundTask:gJumpBgTask];
+                    gJumpBgTask = UIBackgroundTaskInvalid;
+                }
+                return;
+            }
+            os_log(gLog, "[JUMP] 已跳 CarWithin，3 秒后清九号后台");
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{
+                os_log(gLog, "[JUMP] 清九号后台（exit(0)）");
+                exit(0);
+            });
+        }];
+    } else {
+        // NinebotDash：私有 API 按 bundle ID 打开（0.7.37 实测成功）。
+        BOOL ok = NEOpenDashViaLSWorkspace();
+        if (!ok) ok = NEOpenDashViaSBS();
+        if (!ok) {
+            os_log(gLog, "[JUMP] 跳 NinebotDash 失败（两条私有 API 均返回 NO），不清除后台");
             if (gJumpBgTask != UIBackgroundTaskInvalid) {
                 [[UIApplication sharedApplication] endBackgroundTask:gJumpBgTask];
                 gJumpBgTask = UIBackgroundTaskInvalid;
             }
             return;
         }
-        os_log(gLog, "[JUMP] 已跳 CarWithin，3 秒后清九号后台");
+        os_log(gLog, "[JUMP] 已跳 NinebotDash，3 秒后清九号后台");
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
             os_log(gLog, "[JUMP] 清九号后台（exit(0)）");
             exit(0);
         });
-    }];
+    }
 }
 
 static void NEAutoJumpNoteFrame(void) {
-    // 在 NoteFrame 里调（每帧都来，帧线程）。开关关着直接返回；会话沿判断后切主队列排跳转。
-    if (!NEAutoJumpCarWithinEnabled()) return;
+    // 在 NoteFrame 里调（每帧都来，帧线程）。两个开关都关着直接返回；会话沿判断后切主队列排跳转。
+    if (!NEAutoJumpCarWithinEnabled() && !NEAutoJumpNinebotDashEnabled()) return;
     CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
     BOOL shouldSchedule = NO;
     [gLock lock];
@@ -4718,42 +4747,41 @@ static void NEAutoJumpNoteFrame(void) {
     }
     [gLock unlock];
     if (!shouldSchedule) return;
-    os_log(gLog, "[JUMP] 投屏导航开始，3 秒后跳 CarWithin");
+    os_log(gLog, "[JUMP] 投屏导航开始，3 秒后跳到所选 App");
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
         NEAutoJumpFire();
     });
 }
 
-// ---------------- v0.7.37-test：私有 API 跳 NinebotDash 测试 ----------------
-// 临时测试：NinebotDash v1.4.1 没有 URL Scheme，试两条私有 API 路按 bundle ID
-// 打开它。① LSApplicationWorkspace openApplicationWithBundleID:
-// ② SpringBoardServices SBSLaunchApplicationWithIdentifier。两条都要
-// com.apple.springboard.launchapplications entitlement，九号 App 没有，
-// 大概率被 SpringBoard 拦住（返回 NO）；真机测一次就知道。dlopen + dlsym
-// 动态调，不链接私有框架，编不过也不会拖垮主流程。
-static BOOL NETestOpenDashViaLSWorkspace(void) {
+// ---------------- v0.7.38：私有 API 跳 NinebotDash（正式） ----------------
+// NinebotDash v1.4.1 没有 URL Scheme，用两条私有 API 路按 bundle ID 打开它。
+// ① LSApplicationWorkspace openApplicationWithBundleID:
+// ② SpringBoardServices SBSLaunchApplicationWithIdentifier。0.7.37 测试版
+// 实测成功（entitlement 没拦住）。dlopen + dlsym 动态调，不链接私有框架，
+// 编不过也不会拖垮主流程。
+static BOOL NEOpenDashViaLSWorkspace(void) {
     void *h = dlopen("/System/Library/Frameworks/MobileCoreServices.framework/MobileCoreServices", RTLD_NOW);
-    if (!h) { os_log(gLog, "[JUMPTEST] LS: dlopen MobileCoreServices 失败"); return NO; }
+    if (!h) { os_log(gLog, "[JUMP] LS: dlopen MobileCoreServices 失败"); return NO; }
     Class wsCls = objc_getClass("LSApplicationWorkspace");
-    if (!wsCls) { os_log(gLog, "[JUMPTEST] LS: 找不到 LSApplicationWorkspace 类"); return NO; }
+    if (!wsCls) { os_log(gLog, "[JUMP] LS: 找不到 LSApplicationWorkspace 类"); return NO; }
     id ws = ((id (*)(id, SEL))objc_msgSend)(wsCls, sel_registerName("defaultWorkspace"));
-    if (!ws) { os_log(gLog, "[JUMPTEST] LS: defaultWorkspace 为空"); return NO; }
+    if (!ws) { os_log(gLog, "[JUMP] LS: defaultWorkspace 为空"); return NO; }
     SEL sel = sel_registerName("openApplicationWithBundleID:");
-    if (![ws respondsToSelector:sel]) { os_log(gLog, "[JUMPTEST] LS: 不支持 openApplicationWithBundleID:"); return NO; }
+    if (![ws respondsToSelector:sel]) { os_log(gLog, "[JUMP] LS: 不支持 openApplicationWithBundleID:"); return NO; }
     BOOL ok = ((BOOL (*)(id, SEL, id))objc_msgSend)(ws, sel, @"com.zyfzsi.ninebotdash");
-    os_log(gLog, "[JUMPTEST] LSApplicationWorkspace openApplicationWithBundleID: -> %{public}s", ok ? "YES" : "NO");
+    os_log(gLog, "[JUMP] LSApplicationWorkspace openApplicationWithBundleID: -> %{public}s", ok ? "YES" : "NO");
     return ok;
 }
 
-static BOOL NETestOpenDashViaSBS(void) {
+static BOOL NEOpenDashViaSBS(void) {
     void *h = dlopen("/System/Library/PrivateFrameworks/SpringBoardServices.framework/SpringBoardServices", RTLD_NOW);
-    if (!h) { os_log(gLog, "[JUMPTEST] SBS: dlopen SpringBoardServices 失败"); return NO; }
+    if (!h) { os_log(gLog, "[JUMP] SBS: dlopen SpringBoardServices 失败"); return NO; }
     typedef unsigned char (*SBSLaunchFn)(CFStringRef, unsigned char);
     SBSLaunchFn fn = (SBSLaunchFn)dlsym(h, "SBSLaunchApplicationWithIdentifier");
-    if (!fn) { os_log(gLog, "[JUMPTEST] SBS: 找不到 SBSLaunchApplicationWithIdentifier"); return NO; }
+    if (!fn) { os_log(gLog, "[JUMP] SBS: 找不到 SBSLaunchApplicationWithIdentifier"); return NO; }
     unsigned char ok = fn((CFStringRef)@"com.zyfzsi.ninebotdash", 0);
-    os_log(gLog, "[JUMPTEST] SBSLaunchApplicationWithIdentifier -> %{public}s", ok ? "YES" : "NO");
+    os_log(gLog, "[JUMP] SBSLaunchApplicationWithIdentifier -> %{public}s", ok ? "YES" : "NO");
     return (BOOL)ok;
 }
 
@@ -6638,6 +6666,8 @@ static const char NESignInRecordKey = 0; // 设置页：自动签到记录 label
 static const char NEShareRecordKey = 0; // 设置页：自动分享记录 label（v0.6.6）
 static const char NEELKGroupKey = 0;    // 设置页：“七彩日行灯”折叠容器（v0.7.0）
 static const char NEAutoJumpGroupKey = 0; // 设置页：“自动跳转”折叠容器（v0.7.36）
+static const char NEAutoJumpCarWithinSwitchKey = 0; // 设置页：“自动跳转”里跳转Carwithin 开关（互斥用，v0.7.38）
+static const char NEAutoJumpDashSwitchKey = 0;      // 设置页：“自动跳转”里跳转NinebotDash 开关（互斥用，v0.7.38）
 static const char NEELKStatusKey = 0;   // 设置页：日行灯状态 label（v0.7.0）
 static const char NEELKControlsKey = 0; // 设置页：日行灯命令控件（未连接时禁用，v0.7.0）
 static const char NEELKBrightnessKey = 0; // 设置页：日行灯亮度值 label（v0.7.0）
@@ -7620,19 +7650,22 @@ static void NECheckSettingsButton(void) {
     [stack addArrangedSubview:[self groupHeader:@"七彩日行灯" tag:2]];
     [stack addArrangedSubview:elkCard];
 
-    // ---- 自动跳转组（默认折叠；v0.7.36，先只放“跳转Carwithin”一个开关）----
+    // ---- 自动跳转组（默认折叠；v0.7.36 一个开关，v0.7.38 补 NinebotDash，两个互斥）----
     UIStackView *jumpStack = [UIStackView new];
     jumpStack.axis = UILayoutConstraintAxisVertical;
     jumpStack.spacing = 0;
     UILabel *jumpNote = [UILabel new];
-    jumpNote.text = @"投屏导航开启 3 秒后自动跳到所选 App，再过 3 秒清除九号后台（仪表一次只能显示一个源，清后台后所选 App 才能显示）。";
+    jumpNote.text = @"投屏导航开启 3 秒后自动跳到所选 App，再过 3 秒清除九号后台（仪表一次只能显示一个源，清后台后所选 App 才能显示）。两个开关只能开一个。";
     jumpNote.font = [UIFont systemFontOfSize:13];
     jumpNote.textColor = [UIColor secondaryLabelColor];
     jumpNote.numberOfLines = 0;
     [jumpStack addArrangedSubview:[self ne_footnoteView:jumpNote]];
-    [jumpStack addArrangedSubview:[self switchRow:@"跳转Carwithin" key:@"NEAutoJumpCarWithin" on:NEAutoJumpCarWithinEnabled()]];
-    UIButton *dashTestBtn = [self elkButtonWithTitle:@"测试跳 NinebotDash（私有 API）" action:@selector(neTestJumpDashTapped:)];
-    [jumpStack addArrangedSubview:dashTestBtn];
+    UIView *cwRow = [self switchRow:@"跳转Carwithin" key:@"NEAutoJumpCarWithin" on:NEAutoJumpCarWithinEnabled()];
+    [jumpStack addArrangedSubview:cwRow];
+    for (UIView *v in cwRow.subviews) if ([v isKindOfClass:[UISwitch class]]) objc_setAssociatedObject(self, &NEAutoJumpCarWithinSwitchKey, v, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    UIView *dashRow = [self switchRow:@"跳转NinebotDash" key:@"NEAutoJumpNinebotDash" on:NEAutoJumpNinebotDashEnabled()];
+    [jumpStack addArrangedSubview:dashRow];
+    for (UIView *v in dashRow.subviews) if ([v isKindOfClass:[UISwitch class]]) objc_setAssociatedObject(self, &NEAutoJumpDashSwitchKey, v, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     [self ne_styleSeparatorsInStack:jumpStack];
     UIView *jumpCard = [self ne_cardWrappingStack:jumpStack];
     jumpCard.hidden = YES; // 默认折叠，折叠状态存在卡片上
@@ -7654,7 +7687,7 @@ static void NECheckSettingsButton(void) {
     aboutName.text = @"Ninebot pro+";
     aboutName.font = [UIFont boldSystemFontOfSize:16];
     UILabel *aboutVer = [UILabel new];
-    aboutVer.text = @"0.7.37";
+    aboutVer.text = @"0.7.38";
     aboutVer.font = [UIFont systemFontOfSize:15];
     aboutVer.textColor = [UIColor secondaryLabelColor];
     [aboutTitleRow addArrangedSubview:aboutName];
@@ -7805,23 +7838,6 @@ static void NECheckSettingsButton(void) {
 
 - (void)elkTurnOffTapped:(UIButton *)sender {
     [[NEELKStrip shared] turnOff];
-}
-
-// v0.7.37-test：点“测试跳 NinebotDash”按钮。先试 LSApplicationWorkspace，
-// 不行再试 SBS；结果弹框 + os_log。LS 成功的话会直接跳到 NinebotDash
-// （弹框可能看不到，跳过去本身就是成功的信号）。
-- (void)neTestJumpDashTapped:(UIButton *)sender {
-    BOOL ok = NETestOpenDashViaLSWorkspace();
-    if (!ok) ok = NETestOpenDashViaSBS();
-    os_log(gLog, "[JUMPTEST] 最终结果：%{public}s", ok ? "成功" : "失败");
-    NSString *msg = ok
-        ? @"成功！正在跳到 NinebotDash…（如果没跳过去，说明调用返回成功但系统没放行）"
-        : @"两条私有 API 都失败了（LSApplicationWorkspace / SBSLaunchApplicationWithIdentifier 均返回 NO）。九号 App 缺 entitlement，跳不过去，只能等 NinebotDash 加 URL Scheme。";
-    UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"测试跳 NinebotDash"
-                                                                message:msg
-                                                         preferredStyle:UIAlertControllerStyleAlert];
-    [ac addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
-    [self presentViewController:ac animated:YES completion:nil];
 }
 
 - (void)elkPresetColorTapped:(UIButton *)sender {
@@ -8180,6 +8196,14 @@ static void NECheckSettingsButton(void) {
     NSString *key = sw.accessibilityIdentifier;
     if (key.length > 0)
         [[NSUserDefaults standardUserDefaults] setBool:sw.isOn forKey:key];
+    // v0.7.38：自动跳转两个开关互斥——开一个就关另一个（NSUserDefaults 和 UI 一起关；
+    // 编程改 .on 不触发 switchChanged，不会递归）。
+    if (sw.isOn && ([key isEqualToString:@"NEAutoJumpCarWithin"] || [key isEqualToString:@"NEAutoJumpNinebotDash"])) {
+        BOOL isCarWithin = [key isEqualToString:@"NEAutoJumpCarWithin"];
+        [[NSUserDefaults standardUserDefaults] setBool:NO forKey:isCarWithin ? @"NEAutoJumpNinebotDash" : @"NEAutoJumpCarWithin"];
+        UISwitch *otherSw = objc_getAssociatedObject(self, isCarWithin ? &NEAutoJumpDashSwitchKey : &NEAutoJumpCarWithinSwitchKey);
+        if (otherSw) otherSw.on = NO;
+    }
     // 超速提醒或翻页时钟开关变化时，立刻切换定位模式（连续定位开/关）
     if ([key isEqualToString:@"NEHUDSpeedAlert"] ||
         [key isEqualToString:@"NEHUDShowSlot"]) NEApplySpeedLocationMode();
