@@ -1,4 +1,11 @@
-// NinebotEnhance iOS v0.7.36 — 九号出行(cn.ninebot.segway) 投屏画面 HUD 叠加
+// NinebotEnhance iOS v0.7.37 — 九号出行(cn.ninebot.segway) 投屏画面 HUD 叠加
+//
+// v0.7.37（用户 2026-11-30 决定测，临时测试版）：自动跳转组加一个测试按钮
+//   “测试跳 NinebotDash（私有 API）”，点一下试两条私有 API 路
+//   （LSApplicationWorkspace openApplicationWithBundleID: /
+//   SBSLaunchApplicationWithIdentifier）按 bundle ID 打开 NinebotDash，
+//   结果弹框 + os_log。NinebotDash v1.4.1 没有 URL Scheme，这两条路都要
+//   entitlement，大概率被拦；测一次就知道。测完再决定要不要做正式开关。
 //
 // v0.7.36（用户 2026-11-29 决定，额度重置后开工）：设置页新分组“自动跳转”
 //   （默认折叠，跟美化娱乐/导航增强一样），先只放一个开关“跳转Carwithin”
@@ -4718,6 +4725,38 @@ static void NEAutoJumpNoteFrame(void) {
     });
 }
 
+// ---------------- v0.7.37-test：私有 API 跳 NinebotDash 测试 ----------------
+// 临时测试：NinebotDash v1.4.1 没有 URL Scheme，试两条私有 API 路按 bundle ID
+// 打开它。① LSApplicationWorkspace openApplicationWithBundleID:
+// ② SpringBoardServices SBSLaunchApplicationWithIdentifier。两条都要
+// com.apple.springboard.launchapplications entitlement，九号 App 没有，
+// 大概率被 SpringBoard 拦住（返回 NO）；真机测一次就知道。dlopen + dlsym
+// 动态调，不链接私有框架，编不过也不会拖垮主流程。
+static BOOL NETestOpenDashViaLSWorkspace(void) {
+    void *h = dlopen("/System/Library/Frameworks/MobileCoreServices.framework/MobileCoreServices", RTLD_NOW);
+    if (!h) { os_log(gLog, "[JUMPTEST] LS: dlopen MobileCoreServices 失败"); return NO; }
+    Class wsCls = objc_getClass("LSApplicationWorkspace");
+    if (!wsCls) { os_log(gLog, "[JUMPTEST] LS: 找不到 LSApplicationWorkspace 类"); return NO; }
+    id ws = ((id (*)(id, SEL))objc_msgSend)(wsCls, sel_registerName("defaultWorkspace"));
+    if (!ws) { os_log(gLog, "[JUMPTEST] LS: defaultWorkspace 为空"); return NO; }
+    SEL sel = sel_registerName("openApplicationWithBundleID:");
+    if (![ws respondsToSelector:sel]) { os_log(gLog, "[JUMPTEST] LS: 不支持 openApplicationWithBundleID:"); return NO; }
+    BOOL ok = ((BOOL (*)(id, SEL, id))objc_msgSend)(ws, sel, @"com.zyfzsi.ninebotdash");
+    os_log(gLog, "[JUMPTEST] LSApplicationWorkspace openApplicationWithBundleID: -> %{public}s", ok ? "YES" : "NO");
+    return ok;
+}
+
+static BOOL NETestOpenDashViaSBS(void) {
+    void *h = dlopen("/System/Library/PrivateFrameworks/SpringBoardServices.framework/SpringBoardServices", RTLD_NOW);
+    if (!h) { os_log(gLog, "[JUMPTEST] SBS: dlopen SpringBoardServices 失败"); return NO; }
+    typedef unsigned char (*SBSLaunchFn)(CFStringRef, unsigned char);
+    SBSLaunchFn fn = (SBSLaunchFn)dlsym(h, "SBSLaunchApplicationWithIdentifier");
+    if (!fn) { os_log(gLog, "[JUMPTEST] SBS: 找不到 SBSLaunchApplicationWithIdentifier"); return NO; }
+    unsigned char ok = fn((CFStringRef)@"com.zyfzsi.ninebotdash", 0);
+    os_log(gLog, "[JUMPTEST] SBSLaunchApplicationWithIdentifier -> %{public}s", ok ? "YES" : "NO");
+    return (BOOL)ok;
+}
+
 static void NoteFrame(size_t w, size_t h) {
     gFrames++;
     NEAutoJumpNoteFrame(); // v0.7.36 自动跳转：会话沿检测（开关关着时里面直接返回）
@@ -7592,6 +7631,8 @@ static void NECheckSettingsButton(void) {
     jumpNote.numberOfLines = 0;
     [jumpStack addArrangedSubview:[self ne_footnoteView:jumpNote]];
     [jumpStack addArrangedSubview:[self switchRow:@"跳转Carwithin" key:@"NEAutoJumpCarWithin" on:NEAutoJumpCarWithinEnabled()]];
+    UIButton *dashTestBtn = [self elkButtonWithTitle:@"测试跳 NinebotDash（私有 API）" action:@selector(neTestJumpDashTapped:)];
+    [jumpStack addArrangedSubview:dashTestBtn];
     [self ne_styleSeparatorsInStack:jumpStack];
     UIView *jumpCard = [self ne_cardWrappingStack:jumpStack];
     jumpCard.hidden = YES; // 默认折叠，折叠状态存在卡片上
@@ -7613,7 +7654,7 @@ static void NECheckSettingsButton(void) {
     aboutName.text = @"Ninebot pro+";
     aboutName.font = [UIFont boldSystemFontOfSize:16];
     UILabel *aboutVer = [UILabel new];
-    aboutVer.text = @"0.7.36";
+    aboutVer.text = @"0.7.37";
     aboutVer.font = [UIFont systemFontOfSize:15];
     aboutVer.textColor = [UIColor secondaryLabelColor];
     [aboutTitleRow addArrangedSubview:aboutName];
@@ -7764,6 +7805,23 @@ static void NECheckSettingsButton(void) {
 
 - (void)elkTurnOffTapped:(UIButton *)sender {
     [[NEELKStrip shared] turnOff];
+}
+
+// v0.7.37-test：点“测试跳 NinebotDash”按钮。先试 LSApplicationWorkspace，
+// 不行再试 SBS；结果弹框 + os_log。LS 成功的话会直接跳到 NinebotDash
+// （弹框可能看不到，跳过去本身就是成功的信号）。
+- (void)neTestJumpDashTapped:(UIButton *)sender {
+    BOOL ok = NETestOpenDashViaLSWorkspace();
+    if (!ok) ok = NETestOpenDashViaSBS();
+    os_log(gLog, "[JUMPTEST] 最终结果：%{public}s", ok ? "成功" : "失败");
+    NSString *msg = ok
+        ? @"成功！正在跳到 NinebotDash…（如果没跳过去，说明调用返回成功但系统没放行）"
+        : @"两条私有 API 都失败了（LSApplicationWorkspace / SBSLaunchApplicationWithIdentifier 均返回 NO）。九号 App 缺 entitlement，跳不过去，只能等 NinebotDash 加 URL Scheme。";
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"测试跳 NinebotDash"
+                                                                message:msg
+                                                         preferredStyle:UIAlertControllerStyleAlert];
+    [ac addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
+    [self presentViewController:ac animated:YES completion:nil];
 }
 
 - (void)elkPresetColorTapped:(UIButton *)sender {
