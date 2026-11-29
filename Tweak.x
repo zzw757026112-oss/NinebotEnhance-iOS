@@ -1,4 +1,12 @@
-// NinebotEnhance iOS v0.7.35 — 九号出行(cn.ninebot.segway) 投屏画面 HUD 叠加
+// NinebotEnhance iOS v0.7.36 — 九号出行(cn.ninebot.segway) 投屏画面 HUD 叠加
+//
+// v0.7.36（用户 2026-11-29 决定，额度重置后开工）：设置页新分组“自动跳转”
+//   （默认折叠，跟美化娱乐/导航增强一样），先只放一个开关“跳转Carwithin”
+//   （默认关）。开关开着且九号开启投屏导航时，3 秒后 openURL carwithin://
+//   跳 CarWithin，再 3 秒后 exit(0) 清九号后台（仪表一次只能显示一个源，
+//   九号投屏不退出 CarPlay 上不去）。检测复用投屏帧钩子（NBPixelBufferConverter
+//   的 NoteFrame，帧在流 = 正在投屏导航），不另猜钩子。跳之前先拿后台任务，
+//   跳过去退后台后靠它保住自杀那 3 秒。
 //
 // v0.7.35（用户 2026-11-28 00:52 决定）：百变仪表功能整个删掉——超维引擎/高达机甲
 //   主题、预览图、主题切换、主题数据（G 值/音乐/指南针）全部拿掉，仪表恢复官方；
@@ -692,6 +700,7 @@
 #import <substrate.h>
 #import <PhotosUI/PhotosUI.h>
 #import <dlfcn.h>
+#import <stdlib.h> // v0.7.36 自动跳转：exit(0) 清后台用
 // 翻页时钟不依赖任何图片资源（卡片和数字全是运行时画的）。
 // RiderImage.h / RiderMotion.h（v0.2.0 像素骑行小人）已不用，留在仓库里。
 
@@ -707,6 +716,10 @@ static NSLock  *gLock     = nil;   // 叠加层缓存 + 帧计数
 static NSLock  *gDataLock = nil;   // 天气 / 来电 / 联网 / 音量状态
 static int      gFrames   = 0;
 static int      gDumped   = 0;
+// v0.7.36 自动跳转：投屏帧流的会话沿检测 + 跳转/清后台定时器
+static CFAbsoluteTime gJumpLastFrameAt = 0; // 上一帧到达时间（0 = 还没来过帧）
+static BOOL gJumpFiredThisSession = NO;     // 本次投屏会话已触发过跳转
+static UIBackgroundTaskIdentifier gJumpBgTask = UIBackgroundTaskInvalid;
 // 定时器必须有强引用留着（局部变量出作用域就释放，定时器会停）
 static dispatch_source_t gVolumeTimer = nil;
 static dispatch_source_t gButtonTimer = nil;
@@ -4630,8 +4643,84 @@ static void MaybeDump(CGImageRef img, int idx) {
     os_log(gLog, "[CAST] 已导出 %{public}s", path.UTF8String);
 }
 
+// ---------------- v0.7.36：自动跳转 CarWithin ----------------
+// 检测复用已有的投屏帧钩子（NBPixelBufferConverter 的 NoteFrame）：帧在流 =
+// 九号正在投屏导航。NoteFrame 每帧都跑，这里只认“会话沿”——上一帧超过 10 秒
+// 没来，本帧算新会话开始；每个会话只触发一次跳转。
+// 时序：会话开始 → 3 秒后跳 CarWithin（openURL carwithin://）→ 再 3 秒后
+// exit(0) 清九号后台。跳之前先 beginBackgroundTask 拿后台任务，跳过去后
+// App 退后台也能靠它活着等到自杀那 3 秒；否则跳过去就被挂起、杀不掉。
+// 清后台是必须的一步：仪表一次只能显示一个源，九号投屏不退出 CarPlay 上不去。
+// 跳失败（CarWithin 未装）时不杀 App，免得两边都没了。
+static BOOL NEAutoJumpCarWithinEnabled(void) {
+    id v = [[NSUserDefaults standardUserDefaults] objectForKey:@"NEAutoJumpCarWithin"];
+    return v ? [v boolValue] : NO; // 默认关
+}
+
+static void NEAutoJumpFire(void) {
+    // 在主队列跑。先复核开关与投屏仍在推（3 秒内开关被关、或投屏已停，就不跳）。
+    if (!NEAutoJumpCarWithinEnabled()) return;
+    CFAbsoluteTime lastFrame;
+    [gLock lock];
+    lastFrame = gJumpLastFrameAt;
+    [gLock unlock];
+    if (CFAbsoluteTimeGetCurrent() - lastFrame > 2.0) return;
+    // 跳之前先拿后台任务：跳过去后 App 退后台，靠它保住后面 3 秒。
+    if (gJumpBgTask == UIBackgroundTaskInvalid) {
+        gJumpBgTask = [[UIApplication sharedApplication]
+            beginBackgroundTaskWithExpirationHandler:^{
+                // 后台时间快用完还没杀掉：直接自杀，别留着占后台。
+                [[UIApplication sharedApplication] endBackgroundTask:gJumpBgTask];
+                gJumpBgTask = UIBackgroundTaskInvalid;
+                exit(0);
+            }];
+    }
+    NSURL *url = [NSURL URLWithString:@"carwithin://"];
+    [[UIApplication sharedApplication] openURL:url
+                                       options:@{}
+                             completionHandler:^(BOOL success) {
+        if (!success) {
+            os_log(gLog, "[JUMP] 跳 CarWithin 失败（未安装？），不清除后台");
+            if (gJumpBgTask != UIBackgroundTaskInvalid) {
+                [[UIApplication sharedApplication] endBackgroundTask:gJumpBgTask];
+                gJumpBgTask = UIBackgroundTaskInvalid;
+            }
+            return;
+        }
+        os_log(gLog, "[JUMP] 已跳 CarWithin，3 秒后清九号后台");
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            os_log(gLog, "[JUMP] 清九号后台（exit(0)）");
+            exit(0);
+        });
+    }];
+}
+
+static void NEAutoJumpNoteFrame(void) {
+    // 在 NoteFrame 里调（每帧都来，帧线程）。开关关着直接返回；会话沿判断后切主队列排跳转。
+    if (!NEAutoJumpCarWithinEnabled()) return;
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    BOOL shouldSchedule = NO;
+    [gLock lock];
+    BOOL gap = (gJumpLastFrameAt == 0) || (now - gJumpLastFrameAt > 10.0);
+    gJumpLastFrameAt = now;
+    if (gap) gJumpFiredThisSession = NO; // 上一会话已结束（或首次），允许新会话触发
+    if (gap && !gJumpFiredThisSession) {
+        gJumpFiredThisSession = YES;
+        shouldSchedule = YES;
+    }
+    [gLock unlock];
+    if (!shouldSchedule) return;
+    os_log(gLog, "[JUMP] 投屏导航开始，3 秒后跳 CarWithin");
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        NEAutoJumpFire();
+    });
+}
+
 static void NoteFrame(size_t w, size_t h) {
     gFrames++;
+    NEAutoJumpNoteFrame(); // v0.7.36 自动跳转：会话沿检测（开关关着时里面直接返回）
     if (gFrames == 1 || gFrames % 100 == 0) {
         os_log(gLog, "[CAST] frame #%d size=%zux%zu（投屏正在推流，HUD 已叠加）",
                gFrames, w, h);
@@ -6509,6 +6598,7 @@ static const char NENavGroupKey = 0;    // 设置页：“导航增强”折叠�
 static const char NESignInRecordKey = 0; // 设置页：自动签到记录 label
 static const char NEShareRecordKey = 0; // 设置页：自动分享记录 label（v0.6.6）
 static const char NEELKGroupKey = 0;    // 设置页：“七彩日行灯”折叠容器（v0.7.0）
+static const char NEAutoJumpGroupKey = 0; // 设置页：“自动跳转”折叠容器（v0.7.36）
 static const char NEELKStatusKey = 0;   // 设置页：日行灯状态 label（v0.7.0）
 static const char NEELKControlsKey = 0; // 设置页：日行灯命令控件（未连接时禁用，v0.7.0）
 static const char NEELKBrightnessKey = 0; // 设置页：日行灯亮度值 label（v0.7.0）
@@ -7491,6 +7581,25 @@ static void NECheckSettingsButton(void) {
     [stack addArrangedSubview:[self groupHeader:@"七彩日行灯" tag:2]];
     [stack addArrangedSubview:elkCard];
 
+    // ---- 自动跳转组（默认折叠；v0.7.36，先只放“跳转Carwithin”一个开关）----
+    UIStackView *jumpStack = [UIStackView new];
+    jumpStack.axis = UILayoutConstraintAxisVertical;
+    jumpStack.spacing = 0;
+    UILabel *jumpNote = [UILabel new];
+    jumpNote.text = @"投屏导航开启 3 秒后自动跳到所选 App，再过 3 秒清除九号后台（仪表一次只能显示一个源，清后台后所选 App 才能显示）。";
+    jumpNote.font = [UIFont systemFontOfSize:13];
+    jumpNote.textColor = [UIColor secondaryLabelColor];
+    jumpNote.numberOfLines = 0;
+    [jumpStack addArrangedSubview:[self ne_footnoteView:jumpNote]];
+    [jumpStack addArrangedSubview:[self switchRow:@"跳转Carwithin" key:@"NEAutoJumpCarWithin" on:NEAutoJumpCarWithinEnabled()]];
+    [self ne_styleSeparatorsInStack:jumpStack];
+    UIView *jumpCard = [self ne_cardWrappingStack:jumpStack];
+    jumpCard.hidden = YES; // 默认折叠，折叠状态存在卡片上
+    objc_setAssociatedObject(self, &NEAutoJumpGroupKey, jumpCard,
+                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    [stack addArrangedSubview:[self groupHeader:@"自动跳转" tag:3]];
+    [stack addArrangedSubview:jumpCard];
+
 
     // ---- 关于卡（填补底下空白）----
     UIStackView *aboutStack = [UIStackView new];
@@ -7504,7 +7613,7 @@ static void NECheckSettingsButton(void) {
     aboutName.text = @"Ninebot pro+";
     aboutName.font = [UIFont boldSystemFontOfSize:16];
     UILabel *aboutVer = [UILabel new];
-    aboutVer.text = @"0.7.35";
+    aboutVer.text = @"0.7.36";
     aboutVer.font = [UIFont systemFontOfSize:15];
     aboutVer.textColor = [UIColor secondaryLabelColor];
     [aboutTitleRow addArrangedSubview:aboutName];
@@ -7786,7 +7895,7 @@ static void NECheckSettingsButton(void) {
 }
 
 // v0.3.9 追加：折叠分组头（标题 + ▸/▾ 箭头），点一下展开/收起。
-// tag：0 美化娱乐，1 导航增强。折叠状态不持久化，每次进设置页默认都折叠。
+// tag：0 美化娱乐，1 导航增强，2 七彩日行灯，3 自动跳转。折叠状态不持久化，每次进设置页默认都折叠。
 - (UIButton *)groupHeader:(NSString *)title tag:(NSInteger)tag {
     // v0.7.13：系统按钮点按时会自动把标题色变淡一下（高亮态），看着就是
     // 闪一下。改自定义按钮（不自动变色），Normal/Highlighted 两状态的
@@ -7806,12 +7915,14 @@ static void NECheckSettingsButton(void) {
 
 - (void)groupHeaderTapped:(UIButton *)sender {
     const char *key = (sender.tag == 0) ? &NEBeautyGroupKey
-        : (sender.tag == 1) ? &NENavGroupKey : &NEELKGroupKey;
+        : (sender.tag == 1) ? &NENavGroupKey
+        : (sender.tag == 2) ? &NEELKGroupKey : &NEAutoJumpGroupKey;
     UIView *container = objc_getAssociatedObject(self, key); // 卡片（折叠状态存在卡片上）
     if (!container) return;
     BOOL willShow = container.hidden;
     NSString *title = (sender.tag == 0) ? @"美化娱乐"
-        : (sender.tag == 1) ? @"导航增强" : @"七彩日行灯";
+        : (sender.tag == 1) ? @"导航增强"
+        : (sender.tag == 2) ? @"七彩日行灯" : @"自动跳转";
     [sender setTitle:[NSString stringWithFormat:@"%@ %@", willShow ? @"▾" : @"▸", title]
             forState:UIControlStateNormal];
     // v0.7.19：瞬间切换，不做动画。动画六轮都没修好，改回 0.7.12
