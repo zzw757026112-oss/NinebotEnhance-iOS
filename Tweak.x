@@ -719,7 +719,7 @@ static int      gDumped   = 0;
 // v0.7.36 自动跳转：投屏帧流的会话沿检测 + 跳转/清后台定时器
 static CFAbsoluteTime gJumpLastFrameAt = 0; // 上一帧到达时间（0 = 还没来过帧）
 static BOOL gJumpFiredThisSession = NO;     // 本次投屏会话已触发过跳转
-static UIBackgroundTaskIdentifier gJumpBgTask = UIBackgroundTaskInvalid;
+static UIBackgroundTaskIdentifier gJumpBgTask = 0; // 0 == UIBackgroundTaskInvalid（它是 extern 常量，不能当静态初始化器）
 // 定时器必须有强引用留着（局部变量出作用域就释放，定时器会停）
 static dispatch_source_t gVolumeTimer = nil;
 static dispatch_source_t gButtonTimer = nil;
