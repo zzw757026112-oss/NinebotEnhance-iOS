@@ -4659,6 +4659,11 @@ static void MaybeDump(CGImageRef img, int idx) {
 // 活着等到自杀那 3 秒；否则跳过去就被挂起、杀不掉。
 // 清后台是必须的一步：仪表一次只能显示一个源，九号投屏不退出所选 App 上不去。
 // 跳失败（目标 App 未装/私有 API 被拦）时不杀 App，免得两边都没了。
+// v0.7.38：私有 API 跳 NinebotDash 的两个函数在后面定义，NEAutoJumpFire 先调，
+// 先前置声明，免得编译器当隐式（非 static）声明、再跟 static 定义冲突。
+static BOOL NEOpenDashViaLSWorkspace(void);
+static BOOL NEOpenDashViaSBS(void);
+
 static BOOL NEAutoJumpCarWithinEnabled(void) {
     id v = [[NSUserDefaults standardUserDefaults] objectForKey:@"NEAutoJumpCarWithin"];
     return v ? [v boolValue] : NO; // 默认关
