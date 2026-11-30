@@ -718,6 +718,8 @@
 #import <dlfcn.h>
 #import <stdlib.h> // v0.7.36 自动跳转：exit(0) 清后台用
 #import "NEKinetikTheme.h" // v0.7.39 动能竞速主题渲染
+// 注意：只改 NEKinetikTheme.m/h 时不触发 Actions 构建（build.yml push paths 未含它们，
+// GitHub App 改不了 workflow 文件，须在 GitHub 网页上手动加进 paths；顺带改 Tweak.x 可触发构建）。
 // 翻页时钟不依赖任何图片资源（卡片和数字全是运行时画的）。
 // RiderImage.h / RiderMotion.h（v0.2.0 像素骑行小人）已不用，留在仓库里。
 
