@@ -9094,13 +9094,7 @@ static double NEKinetikExtractDouble(id v, int depth) {
         return NAN;
     }
     if ([v isKindOfClass:[NSData class]]) return NAN;
-    // 自定义对象：试 value 属性，再读 value/data/result/rawValue/number ivar
-    if ([v respondsToSelector:@selector(value)]) {
-        @try {
-            double d = NEKinetikExtractDouble([(id)v value], depth + 1);
-            if (!isnan(d)) return d;
-        } @catch (...) {}
-    }
+    // 自定义对象：读 value/data/result/rawValue/number ivar（与 NEProbeSer 同款）
     unsigned int n = 0;
     Ivar *ivs = class_copyIvarList(object_getClass(v), &n);
     double out = NAN;
