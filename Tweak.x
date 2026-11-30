@@ -1,4 +1,13 @@
-// NinebotEnhance iOS v0.7.41 — 九号出行(cn.ninebot.segway) 投屏画面 HUD 叠加
+// NinebotEnhance iOS v0.7.42 — 九号出行(cn.ninebot.segway) 投屏画面 HUD 叠加
+//
+// v0.7.42（用户 2026-11-30 决定）：删百变仪表 + 删自动跳转 NinebotDash。
+//   NinebotDashX 实测好用（原版九主题、车上直读真数据、开机自动连、不用解绑），
+//   插件里照照片重画的动能竞速和跳 NinebotDash 都多余了。删：NEKinetikTheme.m/h、
+//   NEKinetikPreview.h、百变仪表分组 + 动能竞速开关 + 预览图、kinetik 帧渲染 /
+//   G 值（CoreMotion）/ BLE 读数 / 行程累计、使用提示卡第 8 条；删跳转
+//   NinebotDash 开关 + 私有 API 跳转（LSApplicationWorkspace / SBS）。留：
+//   跳转 CarWithin（等 CarWithin-2 的 0x71 实车验证通过后再删）。CoreMotion
+//   从 Makefile 拿掉（只 kinetik 用）。
 //
 // v0.7.41（用户 2026-11-30 对照原版照片要求）：动能竞速按 release IPA 实拍修正。
 //   GitHub main 的 kinetik() 与 release 版不同：① 圆环加白色彗星动效（沿环来回扫，
@@ -719,7 +728,6 @@
 #import <AVFoundation/AVFoundation.h>
 #import <AudioToolbox/AudioServices.h>
 #import <CoreBluetooth/CoreBluetooth.h>
-#import <CoreMotion/CoreMotion.h> // v0.7.41 动能竞速：G 值（纵向/峰值/总峰值）
 #import <os/log.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
@@ -727,10 +735,6 @@
 #import <PhotosUI/PhotosUI.h>
 #import <dlfcn.h>
 #import <stdlib.h> // v0.7.36 自动跳转：exit(0) 清后台用
-#import "NEKinetikTheme.h" // v0.7.39 动能竞速主题渲染（删 NEK_poly 死代码修 -Werror）
-#import "NEKinetikPreview.h" // v0.7.40 动能竞速主题预览图（base64 嵌图，设置卡显示用）
-// 注意：只改 NEKinetikTheme.m/h 时不触发 Actions 构建（build.yml push paths 未含它们，
-// GitHub App 改不了 workflow 文件，须在 GitHub 网页上手动加进 paths；顺带改 Tweak.x 可触发构建）。
 // 翻页时钟不依赖任何图片资源（卡片和数字全是运行时画的）。
 // RiderImage.h / RiderMotion.h（v0.2.0 像素骑行小人）已不用，留在仓库里。
 
@@ -764,33 +768,6 @@ static double         gSpeedKmh     = 0;
 static CFAbsoluteTime gSpeedAt      = 0;
 static BOOL           gWasOverspeed = NO;
 
-// v0.7.39 动能竞速：行程累计（GPS 速度积分，投屏会话开始时清零）+ 航向 + 破纪录扫掠。
-// 全在 gDataLock 下读写；帧线程只读缓存值，不做耗时操作。
-static double         gKinetikCourse    = -1; // CLLocation course，-1 = 无效
-static double         gKinetikTripDist  = 0;  // km，速度积分
-static double         gKinetikTripMax   = 0;  // km/h，本次会话极速
-static CFAbsoluteTime gKinetikTripStart = 0;  // 会话开始时间（0 = 未开始）
-static CFAbsoluteTime gKinetikLastSampleAt = 0; // 上次速度采样时间（积分 dt 用）
-static double         gKinetikPrevPeak  = -1; // 上次破纪录判断用的极速（0.1 km/h 单位）
-static CFAbsoluteTime gKinetikRecordStart = 0; // 破纪录扫掠开始时间（0 = 无）
-
-// v0.7.39 动能竞速：BLE 车电/功率缓存（后台每 2 秒刷新一次，帧线程只读）。
-static double         gKinetikBLEBattery = NAN; // rBattery，0-100；NAN = 未拿到
-static double         gKinetikBLEPower   = NAN; // rPower，有符号瓦；NAN = 未拿到
-static CFAbsoluteTime gKinetikBLEAt      = 0;   // 上次 BLE 刷新时间
-
-// v0.7.41 动能竞速：G 值（CoreMotion）+ 海拔/定位精度（CLLocation）。
-// 全在 gDataLock 下读写；帧线程只读缓存值，不做耗时操作。
-static double         gKinetikAltitude    = NAN; // GPS 海拔（米）；NAN = 未拿到
-static double         gKinetikGPSAccuracy = NAN; // GPS 水平精度（米）；NAN = 未拿到
-static double         gKinetikGMag        = 0;   // 当前总 G 幅值（userAcceleration 模）
-static double         gKinetikLongG       = 0;   // 当前纵向 G（有符号：+加速/-制动）
-static double         gKinetikPeakLongG   = 0;   // 本次会话 |纵向G| 峰值
-static double         gKinetikPeakTotalG  = 0;   // 本次会话总 G 幅值峰值
-static double         gKinetikPrevSpeed   = -1;  // 上次 GPS 速度（定纵向 G 符号用）
-static double         gKinetikGSign       = 0;   // 纵向 G 符号：+1 加速 / -1 制动 / 0 未定
-static CMMotionManager *gKinetikMotionMgr = nil; // CoreMotion（懒启动，只开动能竞速时跑）
-
 // 超速语音朗读（0.3.8）：合成器 static 持有，边沿触发时读一次；
 //  局部变量说到一半会被释放、没声——所以必须长期持有。
 static AVSpeechSynthesizer *gSpeechSynth = nil;
@@ -799,30 +776,6 @@ static BOOL OverlayEnabled(void) {
     id v = [[NSUserDefaults standardUserDefaults] objectForKey:@"NBProjectionOverride"];
     return v ? [v boolValue] : YES;          // 置 NO 即恢复原生画面
 }
-
-// v0.7.39 动能竞速仪表开关（默认关）。与两个自动跳转开关互斥：任一自动跳转
-// 开着时，百变仪表卡片隐藏、且开自动跳转会把这个开关关掉。
-static BOOL NEKinetikTheme(void) {
-    id v = [[NSUserDefaults standardUserDefaults] objectForKey:@"NEKinetikTheme"];
-    return v ? [v boolValue] : NO;
-}
-
-// v0.7.40：动能竞速主题预览图（848x480 PNG，base64 嵌在 NEKinetikPreview.h）。
-// 解码一次缓存，只在设置页显示用，不进帧管线。
-static UIImage *NEKinetikPreviewImage(void) {
-    static UIImage *img = nil;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        NSData *data = [[NSData alloc] initWithBase64EncodedString:@(kNEKinetikPreviewB64)
-                                                            options:NSDataBase64DecodingIgnoreUnknownCharacters];
-        if (data) img = [UIImage imageWithData:data];
-    });
-    return img;
-}
-
-// v0.7.39：动能竞速帧处理（定义在后面的 v0.7.39 节；NoteFrame 与帧钩子调它们）。
-static void NEKinetikNoteFrame(void);
-static CGImageRef NEKinetikRenderFrame(size_t w, size_t h);
 
 // ---------------- HUD 设置（NSUserDefaults，改完下次渲染即生效）----------------
 
@@ -3721,24 +3674,6 @@ static void RefreshWeatherIfNeeded(void) {
         gSpeedKmh = kmh;
         gSpeedAt = CFAbsoluteTimeGetCurrent();
         [gDataLock unlock];
-        // v0.7.39 动能竞速：记航向 + 行程累计（速度积分里程、记极速）。
-        // 只在投屏会话里累计（gKinetikTripStart 由 NoteFrame 会话沿置起）；
-        // 会话外 TripStart 为 0，不累计，避免天气单次定位污染里程。
-        [gDataLock lock];
-        if (loc.course >= 0) gKinetikCourse = loc.course;
-        // v0.7.41 动能竞速：海拔 + 定位精度（实拍底部用；精度 <0 表示无效，不更新）。
-        if (loc.verticalAccuracy >= 0) gKinetikAltitude = loc.altitude;
-        if (loc.horizontalAccuracy >= 0) gKinetikGPSAccuracy = loc.horizontalAccuracy;
-        if (gKinetikTripStart > 0) {
-            CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
-            if (gKinetikLastSampleAt > 0) {
-                double dt = now - gKinetikLastSampleAt;
-                if (dt > 0 && dt < 60) gKinetikTripDist += kmh * dt / 3600.0;
-            }
-            gKinetikLastSampleAt = now;
-            if (kmh > gKinetikTripMax) gKinetikTripMax = kmh;
-        }
-        [gDataLock unlock];
         if (NEHUDSpeedAlert()) {
             NSInteger limit = NEHUDSpeedLimit();
             if (kmh > limit) {
@@ -3773,7 +3708,7 @@ static void RefreshWeatherIfNeeded(void) {
 // （3km 精度，只够天气用）。主线程调（gLocMgr 在主队列创建，回调也在主队列）。
 static void NEApplySpeedLocationMode(void) {
     if (!gLocMgr) return;
-    if (NEHUDSpeedAlert() || NEHUDShowSlot() || NEKinetikTheme()) {
+    if (NEHUDSpeedAlert() || NEHUDShowSlot()) {
         gLocMgr.desiredAccuracy = kCLLocationAccuracyBest;
         [gLocMgr startUpdatingLocation];
     } else {
@@ -4742,38 +4677,27 @@ static void MaybeDump(CGImageRef img, int idx) {
     os_log(gLog, "[CAST] 已导出 %{public}s", path.UTF8String);
 }
 
-// ---------------- v0.7.36：自动跳转（v0.7.38 补 NinebotDash） ----------------
+// ---------------- v0.7.36：自动跳转（v0.7.42 只剩 CarWithin） ----------------
 // 检测复用已有的投屏帧钩子（NBPixelBufferConverter 的 NoteFrame）：帧在流 =
 // 九号正在投屏导航。NoteFrame 每帧都跑，这里只认“会话沿”——上一帧超过 10 秒
 // 没来，本帧算新会话开始；每个会话只触发一次跳转。
-// 时序：会话开始 → 3 秒后跳到所选 App → 再 3 秒后 exit(0) 清九号后台。
-// CarWithin 走 openURL carwithin://；NinebotDash 走私有 API（0.7.37 实测）。
+// 时序：会话开始 → 3 秒后跳到 CarWithin → 再 3 秒后 exit(0) 清九号后台。
+// CarWithin 走 openURL carwithin://。
 // 跳之前先 beginBackgroundTask 拿后台任务，跳过去后 App 退后台也能靠它
 // 活着等到自杀那 3 秒；否则跳过去就被挂起、杀不掉。
-// 清后台是必须的一步：仪表一次只能显示一个源，九号投屏不退出所选 App 上不去。
-// 跳失败（目标 App 未装/私有 API 被拦）时不杀 App，免得两边都没了。
-// v0.7.38：私有 API 跳 NinebotDash 的两个函数在后面定义，NEAutoJumpFire 先调，
-// 先前置声明，免得编译器当隐式（非 static）声明、再跟 static 定义冲突。
-static BOOL NEOpenDashViaLSWorkspace(void);
-static BOOL NEOpenDashViaSBS(void);
+// 清后台是必须的一步：仪表一次只能显示一个源，九号投屏不退出 CarWithin 上不去。
+// 跳失败（CarWithin 未装）时不杀 App，免得两边都没了。
+// v0.7.42：跳转 NinebotDash 已删（DashX 开机自动连，跳转多余）——私有 API
+// 跳转函数（NEOpenDashViaLSWorkspace / NEOpenDashViaSBS）一并拿掉。
 
 static BOOL NEAutoJumpCarWithinEnabled(void) {
     id v = [[NSUserDefaults standardUserDefaults] objectForKey:@"NEAutoJumpCarWithin"];
     return v ? [v boolValue] : NO; // 默认关
 }
 
-static BOOL NEAutoJumpNinebotDashEnabled(void) {
-    id v = [[NSUserDefaults standardUserDefaults] objectForKey:@"NEAutoJumpNinebotDash"];
-    return v ? [v boolValue] : NO; // 默认关
-}
-
 static void NEAutoJumpFire(void) {
-    // 在主队列跑。先定目标（两个开关互斥，但万一都开着 CarWithin 优先），
-    // 再复核开关与投屏仍在推（3 秒内开关被关、或投屏已停，就不跳）。
-    NSInteger target = 0; // 1 = CarWithin，2 = NinebotDash
-    if (NEAutoJumpCarWithinEnabled()) target = 1;
-    else if (NEAutoJumpNinebotDashEnabled()) target = 2;
-    if (target == 0) return;
+    // 在主队列跑。先复核开关与投屏仍在推（3 秒内开关被关、或投屏已停，就不跳）。
+    if (!NEAutoJumpCarWithinEnabled()) return;
     CFAbsoluteTime lastFrame;
     [gLock lock];
     lastFrame = gJumpLastFrameAt;
@@ -4789,50 +4713,30 @@ static void NEAutoJumpFire(void) {
                 exit(0);
             }];
     }
-    if (target == 1) {
-        NSURL *url = [NSURL URLWithString:@"carwithin://"];
-        [[UIApplication sharedApplication] openURL:url
-                                           options:@{}
-                                 completionHandler:^(BOOL success) {
-            if (!success) {
-                os_log(gLog, "[JUMP] 跳 CarWithin 失败（未安装？），不清除后台");
-                if (gJumpBgTask != UIBackgroundTaskInvalid) {
-                    [[UIApplication sharedApplication] endBackgroundTask:gJumpBgTask];
-                    gJumpBgTask = UIBackgroundTaskInvalid;
-                }
-                return;
-            }
-            os_log(gLog, "[JUMP] 已跳 CarWithin，3 秒后清九号后台");
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)),
-                           dispatch_get_main_queue(), ^{
-                os_log(gLog, "[JUMP] 清九号后台（exit(0)）");
-                exit(0);
-            });
-        }];
-    } else {
-        // NinebotDash：私有 API 按 bundle ID 打开（0.7.37 实测成功）。
-        BOOL ok = NEOpenDashViaLSWorkspace();
-        if (!ok) ok = NEOpenDashViaSBS();
-        if (!ok) {
-            os_log(gLog, "[JUMP] 跳 NinebotDash 失败（两条私有 API 均返回 NO），不清除后台");
+    NSURL *url = [NSURL URLWithString:@"carwithin://"];
+    [[UIApplication sharedApplication] openURL:url
+                                       options:@{}
+                             completionHandler:^(BOOL success) {
+        if (!success) {
+            os_log(gLog, "[JUMP] 跳 CarWithin 失败（未安装？），不清除后台");
             if (gJumpBgTask != UIBackgroundTaskInvalid) {
                 [[UIApplication sharedApplication] endBackgroundTask:gJumpBgTask];
                 gJumpBgTask = UIBackgroundTaskInvalid;
             }
             return;
         }
-        os_log(gLog, "[JUMP] 已跳 NinebotDash，3 秒后清九号后台");
+        os_log(gLog, "[JUMP] 已跳 CarWithin，3 秒后清九号后台");
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
             os_log(gLog, "[JUMP] 清九号后台（exit(0)）");
             exit(0);
         });
-    }
+    }];
 }
 
 static void NEAutoJumpNoteFrame(void) {
-    // 在 NoteFrame 里调（每帧都来，帧线程）。两个开关都关着直接返回；会话沿判断后切主队列排跳转。
-    if (!NEAutoJumpCarWithinEnabled() && !NEAutoJumpNinebotDashEnabled()) return;
+    // 在 NoteFrame 里调（每帧都来，帧线程）。开关关着直接返回；会话沿判断后切主队列排跳转。
+    if (!NEAutoJumpCarWithinEnabled()) return;
     CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
     BOOL shouldSchedule = NO;
     [gLock lock];
@@ -4845,48 +4749,16 @@ static void NEAutoJumpNoteFrame(void) {
     }
     [gLock unlock];
     if (!shouldSchedule) return;
-    os_log(gLog, "[JUMP] 投屏导航开始，3 秒后跳到所选 App");
+    os_log(gLog, "[JUMP] 投屏导航开始，3 秒后跳到 CarWithin");
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
         NEAutoJumpFire();
     });
 }
 
-// ---------------- v0.7.38：私有 API 跳 NinebotDash（正式） ----------------
-// NinebotDash v1.4.1 没有 URL Scheme，用两条私有 API 路按 bundle ID 打开它。
-// ① LSApplicationWorkspace openApplicationWithBundleID:
-// ② SpringBoardServices SBSLaunchApplicationWithIdentifier。0.7.37 测试版
-// 实测成功（entitlement 没拦住）。dlopen + dlsym 动态调，不链接私有框架，
-// 编不过也不会拖垮主流程。
-static BOOL NEOpenDashViaLSWorkspace(void) {
-    void *h = dlopen("/System/Library/Frameworks/MobileCoreServices.framework/MobileCoreServices", RTLD_NOW);
-    if (!h) { os_log(gLog, "[JUMP] LS: dlopen MobileCoreServices 失败"); return NO; }
-    Class wsCls = objc_getClass("LSApplicationWorkspace");
-    if (!wsCls) { os_log(gLog, "[JUMP] LS: 找不到 LSApplicationWorkspace 类"); return NO; }
-    id ws = ((id (*)(id, SEL))objc_msgSend)(wsCls, sel_registerName("defaultWorkspace"));
-    if (!ws) { os_log(gLog, "[JUMP] LS: defaultWorkspace 为空"); return NO; }
-    SEL sel = sel_registerName("openApplicationWithBundleID:");
-    if (![ws respondsToSelector:sel]) { os_log(gLog, "[JUMP] LS: 不支持 openApplicationWithBundleID:"); return NO; }
-    BOOL ok = ((BOOL (*)(id, SEL, id))objc_msgSend)(ws, sel, @"com.zyfzsi.ninebotdash");
-    os_log(gLog, "[JUMP] LSApplicationWorkspace openApplicationWithBundleID: -> %{public}s", ok ? "YES" : "NO");
-    return ok;
-}
-
-static BOOL NEOpenDashViaSBS(void) {
-    void *h = dlopen("/System/Library/PrivateFrameworks/SpringBoardServices.framework/SpringBoardServices", RTLD_NOW);
-    if (!h) { os_log(gLog, "[JUMP] SBS: dlopen SpringBoardServices 失败"); return NO; }
-    typedef unsigned char (*SBSLaunchFn)(CFStringRef, unsigned char);
-    SBSLaunchFn fn = (SBSLaunchFn)dlsym(h, "SBSLaunchApplicationWithIdentifier");
-    if (!fn) { os_log(gLog, "[JUMP] SBS: 找不到 SBSLaunchApplicationWithIdentifier"); return NO; }
-    unsigned char ok = fn((CFStringRef)@"com.zyfzsi.ninebotdash", 0);
-    os_log(gLog, "[JUMP] SBSLaunchApplicationWithIdentifier -> %{public}s", ok ? "YES" : "NO");
-    return (BOOL)ok;
-}
-
 static void NoteFrame(size_t w, size_t h) {
     gFrames++;
     NEAutoJumpNoteFrame(); // v0.7.36 自动跳转：会话沿检测（开关关着时里面直接返回）
-    NEKinetikNoteFrame(); // v0.7.39 动能竞速：会话沿清零行程 + BLE 节流刷新（开关关着时里面直接返回）
     if (gFrames == 1 || gFrames % 100 == 0) {
         os_log(gLog, "[CAST] frame #%d size=%zux%zu（投屏正在推流，HUD 已叠加）",
                gFrames, w, h);
@@ -6765,11 +6637,7 @@ static const char NESignInRecordKey = 0; // 设置页：自动签到记录 label
 static const char NEShareRecordKey = 0; // 设置页：自动分享记录 label（v0.6.6）
 static const char NEELKGroupKey = 0;    // 设置页：“七彩日行灯”折叠容器（v0.7.0）
 static const char NEAutoJumpGroupKey = 0; // 设置页：“自动跳转”折叠容器（v0.7.36）
-static const char NEKinetikGroupKey = 0;  // 设置页：“百变仪表”折叠容器（v0.7.39）
-static const char NEKinetikHeaderKey = 0; // 设置页：“百变仪表”分组标题按钮（互斥隐藏用，v0.7.39）
-static const char NEKinetikSwitchKey = 0; // 设置页：“百变仪表”里动能竞速开关（互斥关掉时同步 UI，v0.7.39）
-static const char NEAutoJumpCarWithinSwitchKey = 0; // 设置页：“自动跳转”里跳转Carwithin 开关（互斥用，v0.7.38）
-static const char NEAutoJumpDashSwitchKey = 0;      // 设置页：“自动跳转”里跳转NinebotDash 开关（互斥用，v0.7.38）
+static const char NEAutoJumpCarWithinSwitchKey = 0; // 设置页：“自动跳转”里跳转Carwithin 开关（v0.7.42 只剩这一个）
 static const char NEELKStatusKey = 0;   // 设置页：日行灯状态 label（v0.7.0）
 static const char NEELKControlsKey = 0; // 设置页：日行灯命令控件（未连接时禁用，v0.7.0）
 static const char NEELKBrightnessKey = 0; // 设置页：日行灯亮度值 label（v0.7.0）
@@ -7432,8 +7300,7 @@ static void NECheckSettingsButton(void) {
         @"N币、里程、等级这些自定义显示，关掉开关就恢复真实值。",
         @"HUD 位置和字号只动小胶囊，翻页时钟固定在右边，不跟位置走。",
         @"插件基于九号出行6.10.13编写，如有功能失效，请降级应用或者等待更新。",
-        @"日行灯只支持 ELK-BLEDOB 控制器（duoCo Strip 同款），别的灯带控制不了。",
-        @"百变仪表只在两个自动跳转开关都关闭时出现；开启后投屏画面换成所选主题。"
+        @"日行灯只支持 ELK-BLEDOB 控制器（duoCo Strip 同款），别的灯带控制不了。"
     ];
     // v0.6.11：悬挂缩进——换行后第二行起与第一行文字对齐，不顶到圆点下面。
     // “• ”的实测宽度当 headIndent，第一行不缩进。
@@ -7753,12 +7620,12 @@ static void NECheckSettingsButton(void) {
     [stack addArrangedSubview:[self groupHeader:@"七彩日行灯" tag:2]];
     [stack addArrangedSubview:elkCard];
 
-    // ---- 自动跳转组（默认折叠；v0.7.36 一个开关，v0.7.38 补 NinebotDash，两个互斥）----
+    // ---- 自动跳转组（默认折叠；v0.7.42 只剩跳转 CarWithin，跳转 NinebotDash 已删）----
     UIStackView *jumpStack = [UIStackView new];
     jumpStack.axis = UILayoutConstraintAxisVertical;
     jumpStack.spacing = 0;
     UILabel *jumpNote = [UILabel new];
-    jumpNote.text = @"投屏导航开启 3 秒后自动跳到所选 App，再过 3 秒清除九号后台（仪表一次只能显示一个源，清后台后所选 App 才能显示）。两个开关只能开一个。";
+    jumpNote.text = @"投屏导航开启 3 秒后自动跳到 CarWithin，再过 3 秒清除九号后台（仪表一次只能显示一个源，清后台后 CarWithin 才能显示）。";
     jumpNote.font = [UIFont systemFontOfSize:13];
     jumpNote.textColor = [UIColor secondaryLabelColor];
     jumpNote.numberOfLines = 0;
@@ -7766,9 +7633,6 @@ static void NECheckSettingsButton(void) {
     UIView *cwRow = [self switchRow:@"跳转Carwithin" key:@"NEAutoJumpCarWithin" on:NEAutoJumpCarWithinEnabled()];
     [jumpStack addArrangedSubview:cwRow];
     for (UIView *v in cwRow.subviews) if ([v isKindOfClass:[UISwitch class]]) objc_setAssociatedObject(self, &NEAutoJumpCarWithinSwitchKey, v, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    UIView *dashRow = [self switchRow:@"跳转NinebotDash" key:@"NEAutoJumpNinebotDash" on:NEAutoJumpNinebotDashEnabled()];
-    [jumpStack addArrangedSubview:dashRow];
-    for (UIView *v in dashRow.subviews) if ([v isKindOfClass:[UISwitch class]]) objc_setAssociatedObject(self, &NEAutoJumpDashSwitchKey, v, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     [self ne_styleSeparatorsInStack:jumpStack];
     UIView *jumpCard = [self ne_cardWrappingStack:jumpStack];
     jumpCard.hidden = YES; // 默认折叠，折叠状态存在卡片上
@@ -7776,53 +7640,6 @@ static void NECheckSettingsButton(void) {
                              OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     [stack addArrangedSubview:[self groupHeader:@"自动跳转" tag:3]];
     [stack addArrangedSubview:jumpCard];
-
-    // ---- 百变仪表组（v0.7.39；默认折叠；只在两个自动跳转开关都关闭时出现）----
-    // 互斥：自动跳转开着会跳走并清九号后台，与主题仪表不能同时开。
-    UIStackView *kinetikStack = [UIStackView new];
-    kinetikStack.axis = UILayoutConstraintAxisVertical;
-    kinetikStack.spacing = 0;
-    UILabel *kinetikNote = [UILabel new];
-    kinetikNote.text = @"投屏时用动能竞速主题替换仪表画面（中置功率环）。与自动跳转互斥：开任一自动跳转会把这个开关关掉。";
-    kinetikNote.font = [UIFont systemFontOfSize:13];
-    kinetikNote.textColor = [UIColor secondaryLabelColor];
-    kinetikNote.numberOfLines = 0;
-    [kinetikStack addArrangedSubview:[self ne_footnoteView:kinetikNote]];
-    // v0.7.40：动能竞速主题预览图（848x480，样例数据），显示在开关上方。
-    // 按 848:480 纵横比定高，圆角 8；图片解码一次缓存（NEKinetikPreviewImage）。
-    UIImage *kinetikPreview = NEKinetikPreviewImage();
-    if (kinetikPreview) {
-        UIView *previewWrap = [UIView new];
-        UIImageView *previewView = [[UIImageView alloc] initWithImage:kinetikPreview];
-        previewView.contentMode = UIViewContentModeScaleAspectFit;
-        previewView.layer.cornerRadius = 8;
-        previewView.clipsToBounds = YES;
-        previewView.translatesAutoresizingMaskIntoConstraints = NO;
-        [previewWrap addSubview:previewView];
-        [NSLayoutConstraint activateConstraints:@[
-            [previewView.topAnchor constraintEqualToAnchor:previewWrap.topAnchor constant:8],
-            [previewView.bottomAnchor constraintEqualToAnchor:previewWrap.bottomAnchor constant:-8],
-            [previewView.leadingAnchor constraintEqualToAnchor:previewWrap.leadingAnchor],
-            [previewView.trailingAnchor constraintEqualToAnchor:previewWrap.trailingAnchor],
-            [previewView.heightAnchor constraintEqualToAnchor:previewView.widthAnchor multiplier:(480.0/848.0)]
-        ]];
-        [kinetikStack addArrangedSubview:previewWrap];
-    }
-    UIView *kinetikRow = [self switchRow:@"动能竞速仪表" key:@"NEKinetikTheme" on:NEKinetikTheme()];
-    [kinetikStack addArrangedSubview:kinetikRow];
-    for (UIView *v in kinetikRow.subviews) if ([v isKindOfClass:[UISwitch class]]) objc_setAssociatedObject(self, &NEKinetikSwitchKey, v, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    [self ne_styleSeparatorsInStack:kinetikStack];
-    UIView *kinetikCard = [self ne_cardWrappingStack:kinetikStack];
-    kinetikCard.hidden = YES; // 默认折叠，折叠状态存在卡片上
-    objc_setAssociatedObject(self, &NEKinetikGroupKey, kinetikCard,
-                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    UIButton *kinetikHeader = [self groupHeader:@"百变仪表" tag:4];
-    objc_setAssociatedObject(self, &NEKinetikHeaderKey, kinetikHeader,
-                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    // 互斥：任一自动跳转开着，整组隐藏（标题不出现；卡片默认就是折叠态）
-    kinetikHeader.hidden = NEAutoJumpCarWithinEnabled() || NEAutoJumpNinebotDashEnabled();
-    [stack addArrangedSubview:kinetikHeader];
-    [stack addArrangedSubview:kinetikCard];
 
 
     // ---- 关于卡（填补底下空白）----
@@ -7837,7 +7654,7 @@ static void NECheckSettingsButton(void) {
     aboutName.text = @"Ninebot pro+";
     aboutName.font = [UIFont boldSystemFontOfSize:16];
     UILabel *aboutVer = [UILabel new];
-    aboutVer.text = @"0.7.41";
+    aboutVer.text = @"0.7.42";
     aboutVer.font = [UIFont systemFontOfSize:15];
     aboutVer.textColor = [UIColor secondaryLabelColor];
     [aboutTitleRow addArrangedSubview:aboutName];
@@ -8140,15 +7957,13 @@ static void NECheckSettingsButton(void) {
 - (void)groupHeaderTapped:(UIButton *)sender {
     const char *key = (sender.tag == 0) ? &NEBeautyGroupKey
         : (sender.tag == 1) ? &NENavGroupKey
-        : (sender.tag == 2) ? &NEELKGroupKey
-        : (sender.tag == 4) ? &NEKinetikGroupKey : &NEAutoJumpGroupKey;
+        : (sender.tag == 2) ? &NEELKGroupKey : &NEAutoJumpGroupKey;
     UIView *container = objc_getAssociatedObject(self, key); // 卡片（折叠状态存在卡片上）
     if (!container) return;
     BOOL willShow = container.hidden;
     NSString *title = (sender.tag == 0) ? @"美化娱乐"
         : (sender.tag == 1) ? @"导航增强"
-        : (sender.tag == 2) ? @"七彩日行灯"
-        : (sender.tag == 4) ? @"百变仪表" : @"自动跳转";
+        : (sender.tag == 2) ? @"七彩日行灯" : @"自动跳转";
     [sender setTitle:[NSString stringWithFormat:@"%@ %@", willShow ? @"▾" : @"▸", title]
             forState:UIControlStateNormal];
     // v0.7.19：瞬间切换，不做动画。动画六轮都没修好，改回 0.7.12
@@ -8348,37 +8163,9 @@ static void NECheckSettingsButton(void) {
     NSString *key = sw.accessibilityIdentifier;
     if (key.length > 0)
         [[NSUserDefaults standardUserDefaults] setBool:sw.isOn forKey:key];
-    // v0.7.38：自动跳转两个开关互斥——开一个就关另一个（NSUserDefaults 和 UI 一起关；
-    // 编程改 .on 不触发 switchChanged，不会递归）。
-    if (sw.isOn && ([key isEqualToString:@"NEAutoJumpCarWithin"] || [key isEqualToString:@"NEAutoJumpNinebotDash"])) {
-        BOOL isCarWithin = [key isEqualToString:@"NEAutoJumpCarWithin"];
-        [[NSUserDefaults standardUserDefaults] setBool:NO forKey:isCarWithin ? @"NEAutoJumpNinebotDash" : @"NEAutoJumpCarWithin"];
-        UISwitch *otherSw = objc_getAssociatedObject(self, isCarWithin ? &NEAutoJumpDashSwitchKey : &NEAutoJumpCarWithinSwitchKey);
-        if (otherSw) otherSw.on = NO;
-    }
-    // v0.7.39：百变仪表与自动跳转互斥——开任一自动跳转就关掉动能竞速仪表
-    // （NSUserDefaults 和 UI 一起关），并隐藏百变仪表分组（标题 + 卡片）；
-    // 两个都关掉时再把分组标题显示出来（卡片保持折叠态，用户点标题展开）。
-    if ([key isEqualToString:@"NEAutoJumpCarWithin"] || [key isEqualToString:@"NEAutoJumpNinebotDash"]) {
-        BOOL jumpOn = NEAutoJumpCarWithinEnabled() || NEAutoJumpNinebotDashEnabled();
-        if (jumpOn) {
-            [[NSUserDefaults standardUserDefaults] setBool:NO forKey:@"NEKinetikTheme"];
-            UISwitch *kinetikSw = objc_getAssociatedObject(self, &NEKinetikSwitchKey);
-            if (kinetikSw) kinetikSw.on = NO;
-        }
-        UIButton *kinetikHeader = objc_getAssociatedObject(self, &NEKinetikHeaderKey);
-        UIView *kinetikCard = objc_getAssociatedObject(self, &NEKinetikGroupKey);
-        if (kinetikHeader) {
-            kinetikHeader.hidden = jumpOn;
-            if (jumpOn) [kinetikHeader setTitle:@"▸ 百变仪表" forState:UIControlStateNormal];
-        }
-        if (kinetikCard && jumpOn) kinetikCard.hidden = YES;
-        if (jumpOn) NEApplySpeedLocationMode(); // 动能竞速被关掉，定位模式可能要切回单次
-    }
-    // 超速提醒、翻页时钟或动能竞速开关变化时，立刻切换定位模式（连续定位开/关）
+    // 超速提醒或翻页时钟开关变化时，立刻切换定位模式（连续定位开/关）
     if ([key isEqualToString:@"NEHUDSpeedAlert"] ||
-        [key isEqualToString:@"NEHUDShowSlot"] ||
-        [key isEqualToString:@"NEKinetikTheme"]) NEApplySpeedLocationMode();
+        [key isEqualToString:@"NEHUDShowSlot"]) NEApplySpeedLocationMode();
     // v0.3.9：有效期 9999 开关——同步缓存并按需装钩子（关掉后钩子留着但直接走原实现）
     if ([key isEqualToString:@"NEValidity9999"]) {
         gValidity9999 = sw.isOn;
@@ -9129,302 +8916,12 @@ static void NEProbeStart(void) {
     os_log(gLog, "[PROBE] 车辆数据探测已启动（只读）：5 秒后打方法列表，之后每 10 秒试取指令表，最多 12 次");
 }
 
-// ---------------- v0.7.39：动能竞速主题（kinetik） ----------------
-// 渲染器在 NEKinetikTheme.m（照 Swift 代码逐行抄）；这里只做数据与帧集成。
-// 数据：GPS 速度 + 行程累计；车电/功率优先读 BLE 指令表，拿不到时降级。
-// 注意：kinetik 里没有纵向 G 显示（功率缺失时中央显示 "—"；G 备用是
-// navigationHUD 的逻辑，不是 kinetik 的），所以不接 CoreMotion。
-
-// ---- BLE 指令表：从值里取 double（按 NEProbeSer 的方式读；读不到返回 NAN）----
-static double NEKinetikExtractDouble(id v, int depth) {
-    if (!v || depth > 3) return NAN;
-    if ([v isKindOfClass:[NSNumber class]]) return [(NSNumber *)v doubleValue];
-    if ([v isKindOfClass:[NSString class]]) {
-        NSScanner *sc = [NSScanner scannerWithString:(NSString *)v];
-        double d = 0;
-        return [sc scanDouble:&d] ? d : NAN;
-    }
-    if ([v isKindOfClass:[NSDictionary class]]) {
-        for (NSString *k in @[@"value", @"data", @"result", @"response", @"number", @"rawValue"]) {
-            id sub = [(NSDictionary *)v objectForKey:k];
-            if (sub) {
-                double d = NEKinetikExtractDouble(sub, depth + 1);
-                if (!isnan(d)) return d;
-            }
-        }
-        return NAN;
-    }
-    if ([v isKindOfClass:[NSData class]]) return NAN;
-    // 自定义对象：读 value/data/result/rawValue/number ivar（与 NEProbeSer 同款）
-    unsigned int n = 0;
-    Ivar *ivs = class_copyIvarList(object_getClass(v), &n);
-    double out = NAN;
-    NSArray *want = @[@"value", @"data", @"result", @"rawValue", @"number", @"_value", @"_data"];
-    for (unsigned int i = 0; i < n && isnan(out); i++) {
-        NSString *nm = [NSString stringWithUTF8String:ivar_getName(ivs[i])] ?: @"";
-        if (![want containsObject:nm]) continue;
-        out = NEKinetikExtractDouble(NEProbeReadIvar(v, ivs[i]), depth + 1);
-    }
-    free(ivs);
-    return out;
-}
-
-static NSDictionary *gKinetikBLEDict = nil; // 缓存的指令表（强引用）
-static CFAbsoluteTime gKinetikBLEResolvedAt = 0;
-
-static NSDictionary *NEKinetikBLEGetDictFromHolder(id holder) {
-    if (!holder) return nil;
-    NSArray *want = @[@"deviceCommands", @"commandDict", @"commands"];
-    unsigned int n = 0;
-    Ivar *ivs = class_copyIvarList(object_getClass(holder), &n);
-    NSDictionary *dict = nil;
-    for (unsigned int i = 0; i < n && !dict; i++) {
-        NSString *nm = [NSString stringWithUTF8String:ivar_getName(ivs[i])] ?: @"";
-        if (![want containsObject:nm]) continue;
-        id v = NEProbeReadIvar(holder, ivs[i]);
-        if ([v isKindOfClass:[NSDictionary class]]) dict = v;
-        else if ([v respondsToSelector:@selector(objectForKey:)]) dict = (NSDictionary *)v;
-    }
-    free(ivs);
-    return dict;
-}
-
-// 找指令表（复用 NEProbe 的候选类 + 单例入口 + 持有者查找）；30 秒内用缓存。
-static NSDictionary *NEKinetikBLEResolveDict(void) {
-    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
-    if (gKinetikBLEDict && (now - gKinetikBLEResolvedAt) < 30.0) return gKinetikBLEDict;
-    NSDictionary *found = nil;
-    @try {
-        for (NSString *cn in NEProbeCandidateClasses()) {
-            Class c = objc_getClass(cn.UTF8String);
-            if (!c) continue;
-            NSString *usedSel = nil;
-            id inst = NEProbeTrySingleton(c, &usedSel);
-            if (!inst) continue;
-            id holder = NEProbeFindCommandsHolder(inst, 0, [NSMutableSet set]);
-            if (!holder) continue;
-            found = NEKinetikBLEGetDictFromHolder(holder);
-            if (found) break;
-        }
-    } @catch (...) {}
-    gKinetikBLEDict = found;
-    gKinetikBLEResolvedAt = now;
-    return found;
-}
-
-static double NEKinetikBLEDouble(NSDictionary *dict, NSString *key) {
-    if (!dict) return NAN;
-    id v = nil;
-    @try { v = [dict objectForKey:key]; } @catch (...) { return NAN; }
-    if (!v) return NAN;
-    return NEKinetikExtractDouble(v, 0);
-}
-
-// 本次会话功率峰值（放电/回收）与峰值保持（MotorPowerPeakHold 简化版）
-static double gKinetikPeakPower = 0; // 放电峰值（W）
-static double gKinetikPeakRegen = 0; // 回收峰值（负值 W；0 = 无）
-static double gKinetikHeldWatts = 0;
-static CFAbsoluteTime gKinetikHeldCaptured = 0;
-static CFAbsoluteTime gKinetikHeldPrev = 0;
-
-static double NEKinetikPeakHoldUpdate(double sample, CFAbsoluteTime now) {
-    if (isnan(sample)) { gKinetikHeldWatts = 0; gKinetikHeldCaptured = 0; gKinetikHeldPrev = 0; return 0; }
-    double current = MAX(0, sample);
-    CFAbsoluteTime last = (gKinetikHeldPrev > 0) ? gKinetikHeldPrev : now;
-    if (gKinetikHeldPrev == 0 || now < last || (now - last) >= 2 || current >= gKinetikHeldWatts) {
-        gKinetikHeldWatts = current;
-        gKinetikHeldCaptured = now;
-    } else {
-        double decayTime = MAX(0, now - MAX(last, gKinetikHeldCaptured + 0.9));
-        gKinetikHeldWatts = MAX(current, gKinetikHeldWatts - 2600 * decayTime);
-    }
-    gKinetikHeldPrev = now;
-    return gKinetikHeldWatts;
-}
-
-// BLE 刷新（NoteFrame 里节流 2 秒调）：读 rBattery/rPower，更新峰值。
-static void NEKinetikBLERefresh(void) {
-    NSDictionary *dict = NEKinetikBLEResolveDict();
-    double batt = NEKinetikBLEDouble(dict, @"rBattery");
-    double power = NEKinetikBLEDouble(dict, @"rPower");
-    [gDataLock lock];
-    if (!isnan(batt) && batt >= 0 && batt <= 100) gKinetikBLEBattery = batt;
-    if (!isnan(power)) {
-        gKinetikBLEPower = power;
-        if (power > gKinetikPeakPower) gKinetikPeakPower = power;
-        if (power < gKinetikPeakRegen) gKinetikPeakRegen = power;
-    }
-    gKinetikBLEAt = CFAbsoluteTimeGetCurrent();
-    [gDataLock unlock];
-}
-
-// v0.7.41 动能竞速：G 值（CoreMotion）。userAcceleration 幅值 = 总 G；
-// 纵向 G 的符号由 GPS 速度增减定（加速 + / 制动 -），幅值小于 0.02 G 时归零防抖。
-// 10 Hz 后台队列回调，只写缓存，不碰 UI。懒启动一次，启动后常驻（与定位同理）。
-static void NEKinetikMotionStart(void) {
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        CMMotionManager *mgr = [[CMMotionManager alloc] init];
-        if (!mgr.deviceMotionAvailable) return;
-        mgr.deviceMotionUpdateInterval = 0.1;
-        gKinetikMotionMgr = mgr;
-        NSOperationQueue *q = [[NSOperationQueue alloc] init];
-        q.name = @"NEKinetikMotion";
-        q.maxConcurrentOperationCount = 1;
-        [mgr startDeviceMotionUpdatesToQueue:q withHandler:^(CMDeviceMotion *motion, NSError *error) {
-            if (!motion || error) return;
-            CMAcceleration a = motion.userAcceleration;
-            double mag = sqrt(a.x * a.x + a.y * a.y + a.z * a.z);
-            [gDataLock lock];
-            // 符号：GPS 速度比上次采样涨 >0.3 km/h 为加速（+），跌 >0.3 为制动（-），否则沿用上次符号。
-            double kmh = gSpeedKmh;
-            if (gKinetikPrevSpeed >= 0) {
-                if (kmh - gKinetikPrevSpeed > 0.3) gKinetikGSign = 1;
-                else if (gKinetikPrevSpeed - kmh > 0.3) gKinetikGSign = -1;
-            }
-            gKinetikPrevSpeed = kmh;
-            gKinetikGMag = mag;
-            double longG = (mag < 0.02) ? 0 : gKinetikGSign * mag;
-            gKinetikLongG = longG;
-            if (fabs(longG) > gKinetikPeakLongG) gKinetikPeakLongG = fabs(longG);
-            if (mag > gKinetikPeakTotalG) gKinetikPeakTotalG = mag;
-            [gDataLock unlock];
-        }];
-    });
-}
-
-// 组装一帧快照（帧线程调；只读缓存值，不做耗时操作）。
-static NEKinetikSnapshot NEKinetikBuildSnapshot(void) {
-    NEKinetikSnapshot s;
-    memset(&s, 0, sizeof(s));
-    s.batteryPercent = NAN;
-    s.vehicleRangeKm = NAN;
-    s.vehiclePowerWatts = NAN;
-    s.recordProgress = NAN;
-    s.timestamp = CFAbsoluteTimeGetCurrent();
-    s.isSimulated = NO;
-    CFAbsoluteTime now = s.timestamp;
-
-    [gDataLock lock];
-    double speedKmh = gSpeedKmh;
-    CFAbsoluteTime speedAt = gSpeedAt;
-    double course = gKinetikCourse;
-    double tripDist = gKinetikTripDist;
-    double tripMax = gKinetikTripMax;
-    CFAbsoluteTime tripStart = gKinetikTripStart;
-    double bleBatt = gKinetikBLEBattery;
-    double blePower = gKinetikBLEPower;
-    double peakPower = gKinetikPeakPower;
-    double peakRegen = gKinetikPeakRegen;
-    double prevPeak = gKinetikPrevPeak;
-    CFAbsoluteTime recordStart = gKinetikRecordStart;
-    double altitude = gKinetikAltitude;
-    double gpsAcc = gKinetikGPSAccuracy;
-    double longG = gKinetikLongG;
-    double peakLongG = gKinetikPeakLongG;
-    double peakTotalG = gKinetikPeakTotalG;
-    [gDataLock unlock];
-
-    // 速度新鲜度：5 秒内的 GPS 速度才算有效，否则按 0 处理
-    BOOL speedFresh = (now - speedAt) <= 5.0;
-    s.speedKph = speedFresh ? speedKmh : 0;
-    s.maxSpeedKph = tripMax;
-    double tripDur = (tripStart > 0) ? (now - tripStart) : 0;
-    s.tripDurationSec = MAX(0, tripDur);
-    s.tripDistanceKm = tripDist;
-    s.avgSpeedKph = (tripDur > 1.0) ? (tripDist / (tripDur / 3600.0)) : 0;
-    s.hasGPSFix = (course >= 0);
-    s.headingDegrees = (course >= 0) ? course : 0;
-    // v0.7.41：G 值 / 海拔 / 定位精度（实拍底部用）。
-    s.longitudinalG = longG;
-    s.peakLongitudinalG = peakLongG;
-    s.peakTotalG = peakTotalG;
-    s.altitudeMeters = altitude;
-    s.gpsAccuracyMeters = gpsAcc;
-    // 车电：优先 BLE，拿不到用手机电量
-    if (!isnan(bleBatt)) {
-        s.batteryPercent = bleBatt;
-    } else {
-        float phoneBatt = [UIDevice currentDevice].batteryLevel; // -1 = 未知，0-1
-        if (phoneBatt >= 0) s.batteryPercent = phoneBatt * 100.0;
-    }
-    s.vehiclePowerWatts = blePower; // NAN = 未拿到，渲染器显示 "—"
-    s.vehicleRangeKm = NAN; // 暂无来源，显示 "—"
-    s.peakPowerWatts = peakPower;
-    s.peakRegenWatts = peakRegen;
-    s.heldOutputWatts = NEKinetikPeakHoldUpdate(blePower, now);
-    // 破纪录扫掠（与 Swift SpeedEffectsTracker.sample 一致；1.2 秒）
-    double displayedPeak = round(MAX(0, tripMax) * 10);
-    [gDataLock lock];
-    if (gKinetikRecordStart > 0 && (now - gKinetikRecordStart >= 1.2 || now < gKinetikRecordStart)) {
-        gKinetikRecordStart = 0;
-    }
-    if (displayedPeak > prevPeak && displayedPeak >= 10 && gKinetikRecordStart == 0) {
-        gKinetikRecordStart = now;
-    }
-    gKinetikPrevPeak = displayedPeak;
-    recordStart = gKinetikRecordStart;
-    [gDataLock unlock];
-    if (recordStart > 0) s.recordProgress = (now - recordStart) / 1.2;
-    return s;
-}
-
-// 每帧调（NoteFrame 里调；开关关着直接返回）。
-static void NEKinetikNoteFrame(void) {
-    if (!NEKinetikTheme()) return;
-    NEKinetikMotionStart(); // v0.7.41：G 值（懒启动一次）
-    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
-    // 会话沿：上一帧超过 10 秒没来，算新会话，行程清零
-    static CFAbsoluteTime lastFrameAt = 0;
-    BOOL gap = (lastFrameAt == 0) || (now - lastFrameAt > 10.0);
-    lastFrameAt = now;
-    if (gap) {
-        [gDataLock lock];
-        gKinetikTripDist = 0;
-        gKinetikTripMax = 0;
-        gKinetikTripStart = now;
-        gKinetikLastSampleAt = 0;
-        gKinetikPrevPeak = -1;
-        gKinetikRecordStart = 0;
-        gKinetikPeakPower = 0;
-        gKinetikPeakRegen = 0;
-        gKinetikHeldWatts = 0;
-        gKinetikHeldCaptured = 0;
-        gKinetikHeldPrev = 0;
-        gKinetikPeakLongG = 0;   // v0.7.41：G 峰值随会话清零
-        gKinetikPeakTotalG = 0;
-        gKinetikLongG = 0;
-        gKinetikGMag = 0;
-        gKinetikGSign = 0;
-        gKinetikPrevSpeed = -1;
-        [gDataLock unlock];
-    }
-    // BLE 刷新（节流 2 秒）
-    if (now - gKinetikBLEAt >= 2.0) NEKinetikBLERefresh();
-}
-
-// 渲染一帧主题画面（帧钩子调）。互斥：任一自动跳转开着就不渲染主题。
-static CGImageRef NEKinetikRenderFrame(size_t w, size_t h) {
-    if (!NEKinetikTheme()) return NULL;
-    if (NEAutoJumpCarWithinEnabled() || NEAutoJumpNinebotDashEnabled()) return NULL;
-    NEKinetikSnapshot snap = NEKinetikBuildSnapshot();
-    return NEKinetikRenderImage(&snap, w, h);
-}
-
 // ---------------- Hooks ----------------
 %hook NBPixelBufferConverter
 
 + (CVPixelBufferRef)pixelBufferFromCGImage:(CGImageRef)image {
     NoteFrame(CGImageGetWidth(image), CGImageGetHeight(image));
     if (!image || !OverlayEnabled()) return %orig;
-    // v0.7.39 动能竞速：开着时整帧替换为主题画面（不叠加原画面）
-    CGImageRef themed = NEKinetikRenderFrame(CGImageGetWidth(image), CGImageGetHeight(image));
-    if (themed) {
-        MaybeDump(themed, gFrames);
-        CVPixelBufferRef buf = %orig(themed);
-        CGImageRelease(themed);
-        return buf;
-    }
     CGImageRef composited = CompositeWithOverlay(image);
     if (!composited) return %orig;
     MaybeDump(composited, gFrames);
@@ -9436,14 +8933,6 @@ static CGImageRef NEKinetikRenderFrame(size_t w, size_t h) {
 + (CVPixelBufferRef)pixelBufferFromCGImage_Mjpeg:(CGImageRef)image {
     NoteFrame(CGImageGetWidth(image), CGImageGetHeight(image));
     if (!image || !OverlayEnabled()) return %orig;
-    // v0.7.39 动能竞速：开着时整帧替换为主题画面（不叠加原画面）
-    CGImageRef themed = NEKinetikRenderFrame(CGImageGetWidth(image), CGImageGetHeight(image));
-    if (themed) {
-        MaybeDump(themed, gFrames);
-        CVPixelBufferRef buf = %orig(themed);
-        CGImageRelease(themed);
-        return buf;
-    }
     CGImageRef composited = CompositeWithOverlay(image);
     if (!composited) return %orig;
     MaybeDump(composited, gFrames);
@@ -9455,14 +8944,6 @@ static CGImageRef NEKinetikRenderFrame(size_t w, size_t h) {
 - (CVPixelBufferRef)pixelBufferFromCGImage:(CGImageRef)image {
     NoteFrame(CGImageGetWidth(image), CGImageGetHeight(image));
     if (!image || !OverlayEnabled()) return %orig;
-    // v0.7.39 动能竞速：开着时整帧替换为主题画面（不叠加原画面）
-    CGImageRef themed = NEKinetikRenderFrame(CGImageGetWidth(image), CGImageGetHeight(image));
-    if (themed) {
-        MaybeDump(themed, gFrames);
-        CVPixelBufferRef buf = %orig(themed);
-        CGImageRelease(themed);
-        return buf;
-    }
     CGImageRef composited = CompositeWithOverlay(image);
     if (!composited) return %orig;
     MaybeDump(composited, gFrames);
@@ -9474,14 +8955,6 @@ static CGImageRef NEKinetikRenderFrame(size_t w, size_t h) {
 - (CVPixelBufferRef)pixelBufferFromCGImage_Mjpeg:(CGImageRef)image {
     NoteFrame(CGImageGetWidth(image), CGImageGetHeight(image));
     if (!image || !OverlayEnabled()) return %orig;
-    // v0.7.39 动能竞速：开着时整帧替换为主题画面（不叠加原画面）
-    CGImageRef themed = NEKinetikRenderFrame(CGImageGetWidth(image), CGImageGetHeight(image));
-    if (themed) {
-        MaybeDump(themed, gFrames);
-        CVPixelBufferRef buf = %orig(themed);
-        CGImageRelease(themed);
-        return buf;
-    }
     CGImageRef composited = CompositeWithOverlay(image);
     if (!composited) return %orig;
     MaybeDump(composited, gFrames);
