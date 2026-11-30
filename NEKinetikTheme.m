@@ -176,13 +176,13 @@ static void NEK_dot(NEKCanvas *c, CGFloat x, CGFloat y, CGFloat r, UIColor *colo
 static void NEK_speedDigits(NEKCanvas *c, NSString *speed, CGFloat x, CGFloat y, CGFloat w, CGFloat h,
                             NSTextAlignment align, UIColor *accent, double intensity, double sweep) {
     if (intensity <= 0) {
-        NEK_type(c, speed, x, y, w, h, [UIColor white], align, NO, UIFontWeightBlack, nil);
+        NEK_type(c, speed, x, y, w, h, [UIColor whiteColor], align, NO, UIFontWeightBlack, nil);
         return;
     }
     CGContextRef ctx = c->ctx;
     CGContextSaveGState(ctx);
     CGContextBeginTransparencyLayer(ctx, NULL);
-    NEK_type(c, speed, x, y, w, h, [UIColor white], align, NO, UIFontWeightBlack, nil);
+    NEK_type(c, speed, x, y, w, h, [UIColor whiteColor], align, NO, UIFontWeightBlack, nil);
     CGContextSetBlendMode(ctx, kCGBlendModeSourceAtop);
     CGRect inkRect = CGRectMake(x - 1, y - 1, w + 2, h + 2);
     CGPathRef ink = CGPathCreateWithRect(inkRect, NULL);
@@ -269,9 +269,9 @@ static void NEK_kinetik(NEKCanvas *c, const NEKinetikSnapshot *s, const NEKGauge
     UIColor *muted = NEK_rgb(0xa7b4cb);
     UIColor *green = NEK_rgb(0x30e694);
     UIColor *magenta = NEK_rgb(0xf13561);
-    UIColor *white = [UIColor white];
+    UIColor *white = [UIColor whiteColor];
 
-    NEK_fillRect(c, CGRectMake(0, 0, NEK_DESIGN_W, NEK_DESIGN_H), [UIColor black]);
+    NEK_fillRect(c, CGRectMake(0, 0, NEK_DESIGN_W, NEK_DESIGN_H), [UIColor blackColor]);
 
     static const CGPoint outerPts[16] = {
         {14,68},{28,54},{594,54},{608,68},{608,260},{622,274},{824,274},{838,288},
@@ -283,7 +283,7 @@ static void NEK_kinetik(NEKCanvas *c, const NEKinetikSnapshot *s, const NEKGauge
     CGContextSaveGState(c->ctx);
     CGContextAddPath(c->ctx, outer);
     CGContextClip(c->ctx);
-    UIColor *gridColor = [[UIColor white] colorWithAlphaComponent:0.045];
+    UIColor *gridColor = [[UIColor whiteColor] colorWithAlphaComponent:0.045];
     for (int gx = 35; gx <= 838; gx += 36) {
         CGPoint pts[2] = {{gx, 54}, {gx, 471}};
         NEK_stroke(c, pts, 2, gridColor, 1);
