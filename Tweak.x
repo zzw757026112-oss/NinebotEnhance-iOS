@@ -1,5 +1,8 @@
-// NinebotEnhance iOS v0.7.39 — 九号出行(cn.ninebot.segway) 投屏画面 HUD 叠加
+// NinebotEnhance iOS v0.7.40 — 九号出行(cn.ninebot.segway) 投屏画面 HUD 叠加
 //
+// v0.7.40（用户 2026-11-30 要求）：百变仪表卡片加动能竞速主题预览图。预览图是
+//   按原 Swift 代码渲染的 848x480 PNG（样例数据），base64 嵌在 NEKinetikPreview.h
+//   里，设置页解码一次缓存显示在开关上方。
 // v0.7.39（用户 2026-11-30 决定做）：百变仪表复活，先搬一个主题——动能竞速
 //   （kinetik，中置功率环）。照 huajiaoshu520/NinebotDashX 的 Swift 代码逐行抄
 //   （坐标/颜色/功率环角度/字体缩放全是原数值，不重新画），渲染器放
@@ -718,6 +721,7 @@
 #import <dlfcn.h>
 #import <stdlib.h> // v0.7.36 自动跳转：exit(0) 清后台用
 #import "NEKinetikTheme.h" // v0.7.39 动能竞速主题渲染（删 NEK_poly 死代码修 -Werror）
+#import "NEKinetikPreview.h" // v0.7.40 动能竞速主题预览图（base64 嵌图，设置卡显示用）
 // 注意：只改 NEKinetikTheme.m/h 时不触发 Actions 构建（build.yml push paths 未含它们，
 // GitHub App 改不了 workflow 文件，须在 GitHub 网页上手动加进 paths；顺带改 Tweak.x 可触发构建）。
 // 翻页时钟不依赖任何图片资源（卡片和数字全是运行时画的）。
@@ -782,6 +786,19 @@ static BOOL OverlayEnabled(void) {
 static BOOL NEKinetikTheme(void) {
     id v = [[NSUserDefaults standardUserDefaults] objectForKey:@"NEKinetikTheme"];
     return v ? [v boolValue] : NO;
+}
+
+// v0.7.40：动能竞速主题预览图（848x480 PNG，base64 嵌在 NEKinetikPreview.h）。
+// 解码一次缓存，只在设置页显示用，不进帧管线。
+static UIImage *NEKinetikPreviewImage(void) {
+    static UIImage *img = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSData *data = [[NSData alloc] initWithBase64EncodedString:@(kNEKinetikPreviewB64)
+                                                            options:NSDataBase64DecodingIgnoreUnknownCharacters];
+        if (data) img = [UIImage imageWithData:data];
+    });
+    return img;
 }
 
 // v0.7.39：动能竞速帧处理（定义在后面的 v0.7.39 节；NoteFrame 与帧钩子调它们）。
@@ -7749,6 +7766,26 @@ static void NECheckSettingsButton(void) {
     kinetikNote.textColor = [UIColor secondaryLabelColor];
     kinetikNote.numberOfLines = 0;
     [kinetikStack addArrangedSubview:[self ne_footnoteView:kinetikNote]];
+    // v0.7.40：动能竞速主题预览图（848x480，样例数据），显示在开关上方。
+    // 按 848:480 纵横比定高，圆角 8；图片解码一次缓存（NEKinetikPreviewImage）。
+    UIImage *kinetikPreview = NEKinetikPreviewImage();
+    if (kinetikPreview) {
+        UIView *previewWrap = [UIView new];
+        UIImageView *previewView = [[UIImageView alloc] initWithImage:kinetikPreview];
+        previewView.contentMode = UIViewContentModeScaleAspectFit;
+        previewView.layer.cornerRadius = 8;
+        previewView.clipsToBounds = YES;
+        previewView.translatesAutoresizingMaskIntoConstraints = NO;
+        [previewWrap addSubview:previewView];
+        [NSLayoutConstraint activateConstraints:@[
+            [previewView.topAnchor constraintEqualToAnchor:previewWrap.topAnchor constant:8],
+            [previewView.bottomAnchor constraintEqualToAnchor:previewWrap.bottomAnchor constant:-8],
+            [previewView.leadingAnchor constraintEqualToAnchor:previewWrap.leadingAnchor],
+            [previewView.trailingAnchor constraintEqualToAnchor:previewWrap.trailingAnchor],
+            [previewView.heightAnchor constraintEqualToAnchor:previewView.widthAnchor multiplier:(480.0/848.0)]
+        ]];
+        [kinetikStack addArrangedSubview:previewWrap];
+    }
     UIView *kinetikRow = [self switchRow:@"动能竞速仪表" key:@"NEKinetikTheme" on:NEKinetikTheme()];
     [kinetikStack addArrangedSubview:kinetikRow];
     for (UIView *v in kinetikRow.subviews) if ([v isKindOfClass:[UISwitch class]]) objc_setAssociatedObject(self, &NEKinetikSwitchKey, v, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
