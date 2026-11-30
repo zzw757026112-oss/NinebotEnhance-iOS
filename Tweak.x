@@ -1,5 +1,11 @@
-// NinebotEnhance iOS v0.7.40 — 九号出行(cn.ninebot.segway) 投屏画面 HUD 叠加
+// NinebotEnhance iOS v0.7.41 — 九号出行(cn.ninebot.segway) 投屏画面 HUD 叠加
 //
+// v0.7.41（用户 2026-11-30 对照原版照片要求）：动能竞速按 release IPA 实拍修正。
+//   GitHub main 的 kinetik() 与 release 版不同：① 圆环加白色彗星动效（沿环来回扫，
+//   5 秒一周期），外圈细弧提亮；② 底部改按实拍：纵向 G 值 / 定位 GPS ±精度 / 海拔 /
+//   当前时间 / 峰值 G 值 / 圆环右下总 G 峰值，不再画车电/续航/实时功率/峰值功率；
+//   ③ “回收”改“制动”。G 值接 CoreMotion（userAcceleration 幅值，符号由 GPS 速度
+//   增减定：加速 + / 制动 -），海拔/定位精度接 CLLocation，时间用当前时间。
 // v0.7.40（用户 2026-11-30 要求）：百变仪表卡片加动能竞速主题预览图。预览图是
 //   按原 Swift 代码渲染的 848x480 PNG（样例数据），base64 嵌在 NEKinetikPreview.h
 //   里，设置页解码一次缓存显示在开关上方。
@@ -713,6 +719,7 @@
 #import <AVFoundation/AVFoundation.h>
 #import <AudioToolbox/AudioServices.h>
 #import <CoreBluetooth/CoreBluetooth.h>
+#import <CoreMotion/CoreMotion.h> // v0.7.41 动能竞速：G 值（纵向/峰值/总峰值）
 #import <os/log.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
@@ -771,6 +778,18 @@ static CFAbsoluteTime gKinetikRecordStart = 0; // 破纪录扫掠开始时间（
 static double         gKinetikBLEBattery = NAN; // rBattery，0-100；NAN = 未拿到
 static double         gKinetikBLEPower   = NAN; // rPower，有符号瓦；NAN = 未拿到
 static CFAbsoluteTime gKinetikBLEAt      = 0;   // 上次 BLE 刷新时间
+
+// v0.7.41 动能竞速：G 值（CoreMotion）+ 海拔/定位精度（CLLocation）。
+// 全在 gDataLock 下读写；帧线程只读缓存值，不做耗时操作。
+static double         gKinetikAltitude    = NAN; // GPS 海拔（米）；NAN = 未拿到
+static double         gKinetikGPSAccuracy = NAN; // GPS 水平精度（米）；NAN = 未拿到
+static double         gKinetikGMag        = 0;   // 当前总 G 幅值（userAcceleration 模）
+static double         gKinetikLongG       = 0;   // 当前纵向 G（有符号：+加速/-制动）
+static double         gKinetikPeakLongG   = 0;   // 本次会话 |纵向G| 峰值
+static double         gKinetikPeakTotalG  = 0;   // 本次会话总 G 幅值峰值
+static double         gKinetikPrevSpeed   = -1;  // 上次 GPS 速度（定纵向 G 符号用）
+static double         gKinetikGSign       = 0;   // 纵向 G 符号：+1 加速 / -1 制动 / 0 未定
+static CMMotionManager *gKinetikMotionMgr = nil; // CoreMotion（懒启动，只开动能竞速时跑）
 
 // 超速语音朗读（0.3.8）：合成器 static 持有，边沿触发时读一次；
 //  局部变量说到一半会被释放、没声——所以必须长期持有。
@@ -3707,6 +3726,9 @@ static void RefreshWeatherIfNeeded(void) {
         // 会话外 TripStart 为 0，不累计，避免天气单次定位污染里程。
         [gDataLock lock];
         if (loc.course >= 0) gKinetikCourse = loc.course;
+        // v0.7.41 动能竞速：海拔 + 定位精度（实拍底部用；精度 <0 表示无效，不更新）。
+        if (loc.verticalAccuracy >= 0) gKinetikAltitude = loc.altitude;
+        if (loc.horizontalAccuracy >= 0) gKinetikGPSAccuracy = loc.horizontalAccuracy;
         if (gKinetikTripStart > 0) {
             CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
             if (gKinetikLastSampleAt > 0) {
@@ -7815,7 +7837,7 @@ static void NECheckSettingsButton(void) {
     aboutName.text = @"Ninebot pro+";
     aboutName.font = [UIFont boldSystemFontOfSize:16];
     UILabel *aboutVer = [UILabel new];
-    aboutVer.text = @"0.7.40";
+    aboutVer.text = @"0.7.41";
     aboutVer.font = [UIFont systemFontOfSize:15];
     aboutVer.textColor = [UIColor secondaryLabelColor];
     [aboutTitleRow addArrangedSubview:aboutName];
@@ -9236,6 +9258,41 @@ static void NEKinetikBLERefresh(void) {
     [gDataLock unlock];
 }
 
+// v0.7.41 动能竞速：G 值（CoreMotion）。userAcceleration 幅值 = 总 G；
+// 纵向 G 的符号由 GPS 速度增减定（加速 + / 制动 -），幅值小于 0.02 G 时归零防抖。
+// 10 Hz 后台队列回调，只写缓存，不碰 UI。懒启动一次，启动后常驻（与定位同理）。
+static void NEKinetikMotionStart(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        CMMotionManager *mgr = [[CMMotionManager alloc] init];
+        if (!mgr.deviceMotionAvailable) return;
+        mgr.deviceMotionUpdateInterval = 0.1;
+        gKinetikMotionMgr = mgr;
+        NSOperationQueue *q = [[NSOperationQueue alloc] init];
+        q.name = @"NEKinetikMotion";
+        q.maxConcurrentOperationCount = 1;
+        [mgr startDeviceMotionUpdatesToQueue:q withHandler:^(CMDeviceMotion *motion, NSError *error) {
+            if (!motion || error) return;
+            CMAcceleration a = motion.userAcceleration;
+            double mag = sqrt(a.x * a.x + a.y * a.y + a.z * a.z);
+            [gDataLock lock];
+            // 符号：GPS 速度比上次采样涨 >0.3 km/h 为加速（+），跌 >0.3 为制动（-），否则沿用上次符号。
+            double kmh = gSpeedKmh;
+            if (gKinetikPrevSpeed >= 0) {
+                if (kmh - gKinetikPrevSpeed > 0.3) gKinetikGSign = 1;
+                else if (gKinetikPrevSpeed - kmh > 0.3) gKinetikGSign = -1;
+            }
+            gKinetikPrevSpeed = kmh;
+            gKinetikGMag = mag;
+            double longG = (mag < 0.02) ? 0 : gKinetikGSign * mag;
+            gKinetikLongG = longG;
+            if (fabs(longG) > gKinetikPeakLongG) gKinetikPeakLongG = fabs(longG);
+            if (mag > gKinetikPeakTotalG) gKinetikPeakTotalG = mag;
+            [gDataLock unlock];
+        }];
+    });
+}
+
 // 组装一帧快照（帧线程调；只读缓存值，不做耗时操作）。
 static NEKinetikSnapshot NEKinetikBuildSnapshot(void) {
     NEKinetikSnapshot s;
@@ -9261,6 +9318,11 @@ static NEKinetikSnapshot NEKinetikBuildSnapshot(void) {
     double peakRegen = gKinetikPeakRegen;
     double prevPeak = gKinetikPrevPeak;
     CFAbsoluteTime recordStart = gKinetikRecordStart;
+    double altitude = gKinetikAltitude;
+    double gpsAcc = gKinetikGPSAccuracy;
+    double longG = gKinetikLongG;
+    double peakLongG = gKinetikPeakLongG;
+    double peakTotalG = gKinetikPeakTotalG;
     [gDataLock unlock];
 
     // 速度新鲜度：5 秒内的 GPS 速度才算有效，否则按 0 处理
@@ -9273,7 +9335,12 @@ static NEKinetikSnapshot NEKinetikBuildSnapshot(void) {
     s.avgSpeedKph = (tripDur > 1.0) ? (tripDist / (tripDur / 3600.0)) : 0;
     s.hasGPSFix = (course >= 0);
     s.headingDegrees = (course >= 0) ? course : 0;
-    s.longitudinalG = 0; // kinetik 不用
+    // v0.7.41：G 值 / 海拔 / 定位精度（实拍底部用）。
+    s.longitudinalG = longG;
+    s.peakLongitudinalG = peakLongG;
+    s.peakTotalG = peakTotalG;
+    s.altitudeMeters = altitude;
+    s.gpsAccuracyMeters = gpsAcc;
     // 车电：优先 BLE，拿不到用手机电量
     if (!isnan(bleBatt)) {
         s.batteryPercent = bleBatt;
@@ -9305,6 +9372,7 @@ static NEKinetikSnapshot NEKinetikBuildSnapshot(void) {
 // 每帧调（NoteFrame 里调；开关关着直接返回）。
 static void NEKinetikNoteFrame(void) {
     if (!NEKinetikTheme()) return;
+    NEKinetikMotionStart(); // v0.7.41：G 值（懒启动一次）
     CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
     // 会话沿：上一帧超过 10 秒没来，算新会话，行程清零
     static CFAbsoluteTime lastFrameAt = 0;
@@ -9323,6 +9391,12 @@ static void NEKinetikNoteFrame(void) {
         gKinetikHeldWatts = 0;
         gKinetikHeldCaptured = 0;
         gKinetikHeldPrev = 0;
+        gKinetikPeakLongG = 0;   // v0.7.41：G 峰值随会话清零
+        gKinetikPeakTotalG = 0;
+        gKinetikLongG = 0;
+        gKinetikGMag = 0;
+        gKinetikGSign = 0;
+        gKinetikPrevSpeed = -1;
         [gDataLock unlock];
     }
     // BLE 刷新（节流 2 秒）

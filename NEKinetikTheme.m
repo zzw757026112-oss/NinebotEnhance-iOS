@@ -3,8 +3,11 @@
 //   DashboardThemes.swift kinetik() (554-616 行) + RidePanel 助手 (103-260 行)
 //   DashCanvas.swift (画布抽象) + TelemetryModels.swift (MotorPowerGauge)
 // 只抄原代码的精确数值，不重新设计。
-// 注意：kinetik 里没有纵向 G 显示（功率缺失时中央显示 "—"；
-// G 备用是 navigationHUD 的逻辑，不是 kinetik 的），所以不接 CoreMotion。
+// v0.7.41：按 release IPA 实拍修正（GitHub main 的 kinetik() 与 release 版不同）：
+//   ① 圆环加白色彗星动效（沿环 -123°~123° 来回扫，5 秒一周期）；外圈细弧按实拍提亮。
+//   ② 底部改按实拍：纵向 G 值 / 定位 GPS ±精度 / 海拔 / 当前时间 / 峰值 G 值 /
+//      圆环右下总 G 峰值；不再画车电/续航/实时功率/峰值功率（main 才有，release 没有）。
+//   ③ “回收”改“制动”（实拍左下角是“制动”），量程 “2000 W” 不画。
 #import "NEKinetikTheme.h"
 #import <CoreText/CoreText.h>
 #import <UIKit/UIKit.h>
@@ -256,7 +259,21 @@ static NSString *NEK_headingString(const NEKinetikSnapshot *s) {
     return [NSString stringWithFormat:@"%@ %d°", dir, d];
 }
 
-// ---------- kinetik() 本体（逐行照抄 Swift 554-616 行）----------
+// ---------- 当前时间 HH:MM（v0.7.41 实拍右下角“当前时间”；用 snapshot timestamp）----------
+static NSString *NEK_clockString(CFAbsoluteTime t) {
+    static NSDateFormatter *fmt = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        fmt = [[NSDateFormatter alloc] init];
+        fmt.dateFormat = @"HH:mm";
+        fmt.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
+    });
+    NSDate *date = [NSDate dateWithTimeIntervalSinceReferenceDate:t];
+    return [fmt stringFromDate:date];
+}
+
+// ---------- kinetik() 本体（逐行照抄 Swift 554-616 行；
+//   v0.7.41 底部与圆环动效按 release IPA 实拍改，见文件头注释）----------
 static void NEK_kinetik(NEKCanvas *c, const NEKinetikSnapshot *s, const NEKGauge *meter) {
     UIColor *pink = NEK_rgb(0xf23664);
     UIColor *inside = NEK_rgb(0x0d0b10);
@@ -344,7 +361,18 @@ static void NEK_kinetik(NEKCanvas *c, const NEKinetikSnapshot *s, const NEKGauge
         CGFloat angle = -90 + 213 * meter->hold;
         NEK_arc(c, cx, cy, r, angle - 1, angle + 1, pink, 15);
     }
-    NEK_arc(c, cx, cy, r + 8, -123, 123, [muted colorWithAlphaComponent:0.48], 2);
+    // v0.7.41 圆环彗星动效（实拍顶部白色亮弧，会动）：一段白色弧沿环来回扫，
+    // 5 秒一周期；亮头 24° + 两侧淡光晕。phase 取 timestamp 秒数。
+    // 中心角限制在 -111°~111°，亮头不超出环的 -123°~123° 两端。
+    {
+        double ph = fmod(s->timestamp, 3600.0);
+        double t = fmod(ph, 5.0) / 5.0; // 0..1，5 秒一周期
+        double comet = -111 + 222 * (0.5 - 0.5 * cos(t * 2 * M_PI));
+        NEK_arc(c, cx, cy, r, comet - 24, comet + 24, [white colorWithAlphaComponent:0.25], 15);
+        NEK_arc(c, cx, cy, r, comet - 12, comet + 12, white, 15);
+    }
+    // v0.7.41 外圈细弧按实拍提亮（main 是 muted 0.48，实拍是亮白）。
+    NEK_arc(c, cx, cy, r + 8, -123, 123, [white colorWithAlphaComponent:0.9], 2);
     {
         CGFloat angles[5] = {-90, -37, 16, 69, 123};
         for (int i = 0; i < 5; i++) {
@@ -368,14 +396,12 @@ static void NEK_kinetik(NEKCanvas *c, const NEKinetikSnapshot *s, const NEKGauge
     NEK_speedDigits(c, speedStr, 318, 176, 204, 92, NSTextAlignmentCenter, magenta, intensity, sweep);
     NEK_type(c, @"km/h", 361, 283, 117, 12, muted, NSTextAlignmentCenter, NO, UIFontWeightHeavy, nil);
 
-    // 功率
-    NEK_type(c, @"回收", 284, 320, 47, 11, muted, NSTextAlignmentLeft, NO, UIFontWeightHeavy, nil);
-    NEK_type(c, [NSString stringWithFormat:@"%.0f W", meter->outputScale], 505, 321, 65, 11, muted, NSTextAlignmentRight, NO, UIFontWeightHeavy, nil);
-    NSString *wattsStr = meter->hasWatts ? [NSString stringWithFormat:@"%.0f", meter->watts] : @"—";
-    NSString *wattsDisplay = meter->hasWatts ? [wattsStr stringByAppendingString:@" W"] : wattsStr;
-    UIColor *wattsColor = (meter->level == NEKPowerRecovery) ? green : white;
-    NEK_type(c, wattsDisplay, 334, 322, 174, 24, wattsColor, NSTextAlignmentCenter, NO, UIFontWeightHeavy, nil);
-    NEK_type(c, @"实时功率", 357, 357, 124, 12, muted, NSTextAlignmentCenter, NO, UIFontWeightHeavy, nil);
+    // v0.7.41 底部按实拍：纵向 G 值（中央，替实时功率）；“回收”改“制动”，量程不画。
+    NEK_type(c, @"制动", 284, 320, 47, 11, muted, NSTextAlignmentLeft, NO, UIFontWeightHeavy, nil);
+    NSString *gStr = !isnan(s->longitudinalG)
+        ? [NSString stringWithFormat:@"%+.2f G", s->longitudinalG] : @"—";
+    NEK_type(c, gStr, 334, 322, 174, 24, white, NSTextAlignmentCenter, NO, UIFontWeightHeavy, nil);
+    NEK_type(c, @"纵向 G 值", 357, 357, 124, 12, muted, NSTextAlignmentCenter, NO, UIFontWeightHeavy, nil);
 
     // 满载圆点：level==maximum 时才有脉冲阴影（blur 7+2*sin(phase*6π)）
     {
@@ -390,28 +416,36 @@ static void NEK_kinetik(NEKCanvas *c, const NEKinetikSnapshot *s, const NEKGauge
         CGContextRestoreGState(c->ctx);
     }
     NEK_type(c, @"满载", 557, 266, 48, 11, pink, NSTextAlignmentCenter, NO, UIFontWeightHeavy, nil);
+    // v0.7.41 圆环右下总 G 峰值（实拍 0.65 G，在满载标签下方）。
+    NSString *totalGStr = [NSString stringWithFormat:@"%.2f G", s->peakTotalG];
+    NEK_type(c, totalGStr, 557, 290, 60, 16, white, NSTextAlignmentLeft, NO, UIFontWeightHeavy, nil);
 
-    // 峰值功率
-    NSString *peakW = (s->peakPowerWatts > 0 || meter->hasWatts)
-        ? [NSString stringWithFormat:@"%.0f W", s->peakPowerWatts] : @"—";
-    NEK_type(c, peakW, 627, 355, 194, 21, pink, NSTextAlignmentLeft, NO, UIFontWeightHeavy, nil);
-    NEK_type(c, @"峰值功率", 627, 385, 150, 11, pink, NSTextAlignmentLeft, NO, UIFontWeightHeavy, nil);
+    // v0.7.41 右列：当前时间 + 峰值 G 值（替峰值功率）。
+    NSString *clock = NEK_clockString(s->timestamp);
+    NEK_type(c, clock, 627, 288, 197, 30, white, NSTextAlignmentLeft, NO, UIFontWeightHeavy, nil);
+    NEK_type(c, @"当前时间", 627, 322, 130, 11, muted, NSTextAlignmentLeft, NO, UIFontWeightHeavy, nil);
+    NSString *peakGStr = [NSString stringWithFormat:@"%.2f G", s->peakLongitudinalG];
+    NEK_type(c, peakGStr, 627, 348, 194, 21, pink, NSTextAlignmentLeft, NO, UIFontWeightHeavy, nil);
+    NEK_type(c, @"峰值 G 值", 627, 372, 130, 11, pink, NSTextAlignmentLeft, NO, UIFontWeightHeavy, nil);
 
-    // 车电 / 续航
-    NSString *charge = !isnan(s->batteryPercent)
-        ? [NSString stringWithFormat:@"%.0f%%", s->batteryPercent] : @"—";
-    NSString *range = !isnan(s->vehicleRangeKm)
-        ? [NSString stringWithFormat:@"%.1f km", s->vehicleRangeKm] : @"—";
-    NEK_type(c, @"车电", 54, 391, 64, 12, muted, NSTextAlignmentLeft, NO, UIFontWeightHeavy, nil);
-    NEK_type(c, charge, 443, 388, 143, 17, white, NSTextAlignmentRight, NO, UIFontWeightHeavy, nil);
+    // v0.7.41 定位 / 海拔（替车电 / 续航）。
+    NSString *gpsStr = (s->hasGPSFix && !isnan(s->gpsAccuracyMeters))
+        ? [NSString stringWithFormat:@"GPS ±%.0fm", s->gpsAccuracyMeters] : @"—";
+    NEK_type(c, @"定位", 54, 391, 64, 12, muted, NSTextAlignmentLeft, NO, UIFontWeightHeavy, nil);
+    NEK_type(c, gpsStr, 443, 388, 143, 17, white, NSTextAlignmentRight, NO, UIFontWeightHeavy, nil);
     NEK_rect(c, 54, 411, 532, 3, NEK_rgb(0x373038), 0);
-    double batt = isnan(s->batteryPercent) ? 0 : s->batteryPercent;
-    NEK_rect(c, 54, 411, 532 * batt / 100.0, 6, white, 0);
-    NEK_type(c, @"续航", 54, 431, 62, 12, pink, NSTextAlignmentLeft, NO, UIFontWeightHeavy, nil);
-    NEK_type(c, range, 418, 428, 168, 16, pink, NSTextAlignmentRight, NO, UIFontWeightHeavy, nil);
+    if (s->hasGPSFix && !isnan(s->gpsAccuracyMeters)) {
+        // 精度越好条越满：±5m 满格，每差 60m 减一格，最低 0.2。
+        double fill = MIN(1, MAX(0.2, 1.0 - (s->gpsAccuracyMeters - 5.0) / 60.0));
+        NEK_rect(c, 54, 411, 532 * fill, 6, white, 0);
+    }
+    NSString *altStr = !isnan(s->altitudeMeters)
+        ? [NSString stringWithFormat:@"%.0f m", s->altitudeMeters] : @"—";
+    NEK_type(c, @"海拔", 54, 431, 62, 12, pink, NSTextAlignmentLeft, NO, UIFontWeightHeavy, nil);
+    NEK_type(c, altStr, 418, 428, 168, 16, pink, NSTextAlignmentRight, NO, UIFontWeightHeavy, nil);
     NEK_rect(c, 54, 451, 532, 3, [pink colorWithAlphaComponent:0.22], 0);
-    if (!isnan(s->vehicleRangeKm)) {
-        NEK_rect(c, 54, 450, 532 * MIN(1, MAX(0, s->vehicleRangeKm / 80.0)), 6, pink, 0);
+    if (!isnan(s->altitudeMeters)) {
+        NEK_rect(c, 54, 450, 532 * MIN(1, MAX(0, s->altitudeMeters / 250.0)), 6, pink, 0);
     }
 
     // 均速差值卡
