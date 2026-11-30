@@ -139,12 +139,6 @@ static void NEK_card(NEKCanvas *c, CGFloat x, CGFloat y, CGFloat w, CGFloat h,
     NEK_roundedRectStroke(c, frame, r, edge, 1.3);
 }
 
-static void NEK_poly(NEKCanvas *c, const CGPoint *pts, int n, UIColor *color) {
-    CGPathRef p = NEK_makePath(pts, n, YES);
-    NEK_fillPath(c, p, color);
-    CGPathRelease(p);
-}
-
 static void NEK_stroke(NEKCanvas *c, const CGPoint *pts, int n, UIColor *color, CGFloat w) {
     CGPathRef p = NEK_makePath(pts, n, NO);
     NEK_strokePath(c, p, color, w);

@@ -717,7 +717,7 @@
 #import <PhotosUI/PhotosUI.h>
 #import <dlfcn.h>
 #import <stdlib.h> // v0.7.36 自动跳转：exit(0) 清后台用
-#import "NEKinetikTheme.h" // v0.7.39 动能竞速主题渲染
+#import "NEKinetikTheme.h" // v0.7.39 动能竞速主题渲染（删 NEK_poly 死代码修 -Werror）
 // 注意：只改 NEKinetikTheme.m/h 时不触发 Actions 构建（build.yml push paths 未含它们，
 // GitHub App 改不了 workflow 文件，须在 GitHub 网页上手动加进 paths；顺带改 Tweak.x 可触发构建）。
 // 翻页时钟不依赖任何图片资源（卡片和数字全是运行时画的）。
