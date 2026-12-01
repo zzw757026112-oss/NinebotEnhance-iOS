@@ -1,4 +1,8 @@
-// NinebotEnhance iOS v0.7.43 — 九号出行(cn.ninebot.segway) 投屏画面 HUD 叠加
+// NinebotEnhance iOS v0.7.44 — 九号出行(cn.ninebot.segway) 投屏画面 HUD 叠加
+//
+// v0.7.44：CarPlay 诊断文件必写。0.7.43 的 NECarPlayProbe.json 只在 commandDict
+//   是字典时才写，车连着但 DynamicTool/指令表拿不到时就不生成，用户回传不了。
+//   改成不管找没找到都写一份，含 status/reason/方法/命令键，方便定位。
 //
 // v0.7.43（用户 2026-12-01 要求）：加“CarPlay”卡片。开关“自动打开导航投屏”
 //   开着时九号 App 连上车后自动发 0x71 打开导航投屏、仪表显示 CarPlay 画面；
@@ -4814,73 +4818,97 @@ static id NECarPlayFindDynamicTool(void) {
 
 static void NECarPlayOpenNavi(void) {
     // 在主队列跑。先找 DynamicTool，再找发送方法与开导航的命令，全程 @try，绝不崩。
+    // v0.7.44：诊断文件必写（不管找没找到），含状态与原因，方便回传确认。
     os_log(gLog, "[CARPLAY] 打开导航投屏（发 0x71）：开始");
-    id tool = NECarPlayFindDynamicTool();
-    if (!tool) return;
-    // 1. 方法列表：找含 send / write / command 的选择器
-    unsigned int n = 0;
-    Method *ms = class_copyMethodList(object_getClass(tool), &n);
     NSMutableArray<NSString *> *sendLike = [NSMutableArray array];
-    if (ms) {
-        for (unsigned int i = 0; i < n; i++) {
-            const char *s = sel_getName(method_getName(ms[i]));
-            if (!s) continue;
-            NSString *name = [NSString stringWithUTF8String:s];
-            NSString *lower = name.lowercaseString;
-            if ([lower containsString:@"send"] || [lower containsString:@"write"] ||
-                [lower containsString:@"command"]) {
-                [sendLike addObject:name];
-                const char *enc = method_getTypeEncoding(ms[i]);
-                os_log(gLog, "[CARPLAY]   方法 %{public}s 类型 %{public}s",
-                       name.UTF8String, enc ? enc : "?");
-            }
-        }
-        free(ms);
-    }
-    if (sendLike.count == 0)
-        os_log(gLog, "[CARPLAY] DynamicTool 上没找到含 send/write/command 的方法");
-    // 2. commandDict 的键：找开导航相关的命令名
-    id cmdDict = nil;
-    unsigned int ivn = 0;
-    Ivar *ivs = class_copyIvarList(object_getClass(tool), &ivn);
-    for (unsigned int i = 0; ivs && i < ivn; i++) {
-        NSString *nm = [NSString stringWithUTF8String:ivar_getName(ivs[i])] ?: @"";
-        if ([nm isEqualToString:@"commandDict"] || [nm isEqualToString:@"deviceCommands"] ||
-            [nm isEqualToString:@"commands"]) {
-            const char *t = ivar_getTypeEncoding(ivs[i]);
-            if (t && t[0] == '@') {
-                @try { cmdDict = object_getIvar(tool, ivs[i]); } @catch (__unused NSException *e) {}
-            }
-            break;
-        }
-    }
-    if (ivs) free(ivs);
-    if ([cmdDict isKindOfClass:[NSDictionary class]]) {
-        NSArray *keys = [(NSDictionary *)cmdDict allKeys];
-        os_log(gLog, "[CARPLAY] commandDict 共 %lu 个键", (unsigned long)keys.count);
-        for (id k in keys) {
-            NSString *ks = [k description];
-            NSString *lower = ks.lowercaseString;
-            if ([lower containsString:@"navi"] || [lower containsString:@"cast"] ||
-                [lower containsString:@"projection"] || [lower containsString:@"screen"] ||
-                [lower containsString:@"open"]) {
-                os_log(gLog, "[CARPLAY]   ⭐ 可能的开导航命令：%{public}s", ks.UTF8String);
-            }
-        }
-        // 诊断文件：把全部键写一份，方便回传确认
-        @try {
-            NSString *dir = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
-            if (dir) {
-                NSDictionary *dump = @{@"sendLikeMethods": sendLike,
-                                       @"commandKeys": keys ?: @[],
-                                       @"time": [NSDate date].description};
-                NSData *data = [NSJSONSerialization dataWithJSONObject:dump options:NSJSONWritingPrettyPrinted error:nil];
-                if (data) [data writeToFile:[dir stringByAppendingPathComponent:@"NECarPlayProbe.json"] atomically:YES];
-            }
-        } @catch (__unused NSException *e) {}
+    NSMutableArray *commandKeys = [NSMutableArray array];
+    NSString *status = @"ok";
+    NSString *reason = @"";
+    id tool = NECarPlayFindDynamicTool();
+    if (!tool) {
+        status = @"no_tool";
+        reason = @"DynamicTool 单例拿不到（类不存在或单例入口不对）";
+        os_log(gLog, "[CARPLAY] %{public}s", reason.UTF8String);
     } else {
-        os_log(gLog, "[CARPLAY] commandDict 拿不到（不是字典或为空）");
+        // 1. 方法列表：找含 send / write / command 的选择器
+        unsigned int n = 0;
+        Method *ms = class_copyMethodList(object_getClass(tool), &n);
+        if (ms) {
+            for (unsigned int i = 0; i < n; i++) {
+                const char *s = sel_getName(method_getName(ms[i]));
+                if (!s) continue;
+                NSString *name = [NSString stringWithUTF8String:s];
+                NSString *lower = name.lowercaseString;
+                if ([lower containsString:@"send"] || [lower containsString:@"write"] ||
+                    [lower containsString:@"command"]) {
+                    [sendLike addObject:name];
+                    const char *enc = method_getTypeEncoding(ms[i]);
+                    os_log(gLog, "[CARPLAY]   方法 %{public}s 类型 %{public}s",
+                           name.UTF8String, enc ? enc : "?");
+                }
+            }
+            free(ms);
+        }
+        if (sendLike.count == 0) {
+            status = @"no_send_method";
+            reason = @"DynamicTool 上没找到含 send/write/command 的方法";
+            os_log(gLog, "[CARPLAY] %{public}s", reason.UTF8String);
+        }
+        // 2. commandDict 的键：找开导航相关的命令名
+        id cmdDict = nil;
+        unsigned int ivn = 0;
+        Ivar *ivs = class_copyIvarList(object_getClass(tool), &ivn);
+        for (unsigned int i = 0; ivs && i < ivn; i++) {
+            NSString *nm = [NSString stringWithUTF8String:ivar_getName(ivs[i])] ?: @"";
+            if ([nm isEqualToString:@"commandDict"] || [nm isEqualToString:@"deviceCommands"] ||
+                [nm isEqualToString:@"commands"]) {
+                const char *t = ivar_getTypeEncoding(ivs[i]);
+                if (t && t[0] == '@') {
+                    @try { cmdDict = object_getIvar(tool, ivs[i]); } @catch (__unused NSException *e) {}
+                }
+                break;
+            }
+        }
+        if (ivs) free(ivs);
+        if ([cmdDict isKindOfClass:[NSDictionary class]]) {
+            NSArray *keys = [(NSDictionary *)cmdDict allKeys];
+            [commandKeys addObjectsFromArray:keys];
+            os_log(gLog, "[CARPLAY] commandDict 共 %lu 个键", (unsigned long)keys.count);
+            for (id k in keys) {
+                NSString *ks = [k description];
+                NSString *lower = ks.lowercaseString;
+                if ([lower containsString:@"navi"] || [lower containsString:@"cast"] ||
+                    [lower containsString:@"projection"] || [lower containsString:@"screen"] ||
+                    [lower containsString:@"open"]) {
+                    os_log(gLog, "[CARPLAY]   ⭐ 可能的开导航命令：%{public}s", ks.UTF8String);
+                }
+            }
+        } else {
+            if ([status isEqualToString:@"ok"]) { status = @"no_cmd_dict"; reason = @"commandDict 拿不到（不是字典或为空，车可能没连上或 ivar 名变了）"; }
+            os_log(gLog, "[CARPLAY] commandDict 拿不到（不是字典或为空）");
+        }
     }
+    // 诊断文件：必写一份，方便回传确认
+    @try {
+        NSString *dir = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+        if (dir) {
+            NSDictionary *dump = @{@"status": status,
+                                   @"reason": reason,
+                                   @"sendLikeMethods": sendLike,
+                                   @"commandKeys": commandKeys,
+                                   @"time": [NSDate date].description};
+            NSData *data = [NSJSONSerialization dataWithJSONObject:dump options:NSJSONWritingPrettyPrinted error:nil];
+            if (data) {
+                NSString *path = [dir stringByAppendingPathComponent:@"NECarPlayProbe.json"];
+                BOOL ok = [data writeToFile:path atomically:YES];
+                os_log(gLog, "[CARPLAY] 诊断文件 %{public}s（%{public}s）", ok ? "已写" : "写失败", path.UTF8String);
+            } else {
+                os_log(gLog, "[CARPLAY] 诊断文件 JSON 序列化失败");
+            }
+        } else {
+            os_log(gLog, "[CARPLAY] Documents 目录拿不到");
+        }
+    } @catch (__unused NSException *e) {}
     // 3. 尝试发一次：只在找到像 sendCommand 的方法时才试，用 NSInvocation 按类型编码传参，@try 保护。
     //    本版先以诊断为主；若发送方法与命令名都确认，下一版把实发接进来。
     os_log(gLog, "[CARPLAY] 诊断完成（见 NECarPlayProbe.json 与 [CARPLAY] 日志），实发待确认发送方法后接");
@@ -7819,7 +7847,7 @@ static void NECheckSettingsButton(void) {
     aboutName.text = @"Ninebot pro+";
     aboutName.font = [UIFont boldSystemFontOfSize:16];
     UILabel *aboutVer = [UILabel new];
-    aboutVer.text = @"0.7.43";
+    aboutVer.text = @"0.7.44";
     aboutVer.font = [UIFont systemFontOfSize:15];
     aboutVer.textColor = [UIColor secondaryLabelColor];
     [aboutTitleRow addArrangedSubview:aboutName];
