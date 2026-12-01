@@ -1,5 +1,11 @@
-// NinebotEnhance iOS v0.7.50 — 九号出行(cn.ninebot.segway) 投屏画面 HUD 叠加
+// NinebotEnhance iOS v0.7.51 — 九号出行(cn.ninebot.segway) 投屏画面 HUD 叠加
 //
+// v0.7.51：0.7.50 的 NECarPlayHook.json 没生成。两个可能：
+//   (a) Hook 没装上——%ctor 时 NBDynamicModuleService 类还没加载，
+//       用户又没点过插件的手动按钮（那个是补装入口），所以拦截从没生效；
+//   (b) App 开导航没走 sendBleData/sendBleDataHex，走了另外两个发送方法。
+//   本版：四个发送方法全 hook；%ctor 里装不上就 5 秒、15 秒后重试，
+//   再补一个开关触发的安装入口（点 CarPlay 开关也装一次）。
 // v0.7.50：0.7.49 深挖结论：Service 无 ivar（无命令表可读）、
 //   NaviBleCommandHeper 无 @objc 方法、Service 只有 4 个 BLE 发送方法。
 //   sendBleData:@(0x71) 没反应，说明 arg1 不是 NSNumber。
@@ -5104,6 +5110,8 @@ static void NECarPlayDeepProbe(NSMutableDictionary *dump) {
 // 写 Documents/NECarPlayHook.json（追加一条）。
 static void (*origSendBleData)(id, SEL, id, id, id) = NULL;
 static void (*origSendBleDataHex)(id, SEL, id, id, id) = NULL;
+static void (*origSendBleCmdResp)(id, SEL, id, id, id) = NULL;
+static void (*origSendBleModCmdResp)(id, SEL, id, id, id, id, id) = NULL;
 
 static void NECarPlayHookLog(NSString *method, id arg1, id arg2) {
     NSString *a1cls = arg1 ? NSStringFromClass([arg1 class]) : @"nil";
@@ -5153,6 +5161,20 @@ static void hookSendBleDataHex(id self, SEL _cmd, id arg1, id arg2, id completio
     NECarPlayHookLog(@"sendBleDataHex:hex:completion:", arg1, arg2);
     if (origSendBleDataHex) origSendBleDataHex(self, _cmd, arg1, arg2, completion);
 }
+static void hookSendBleCmdResp(id self, SEL _cmd, id arg1, id arg2, id completion) {
+    NECarPlayHookLog(@"sendBleCommandResponse:data:completion:", arg1, arg2);
+    if (origSendBleCmdResp) origSendBleCmdResp(self, _cmd, arg1, arg2, completion);
+}
+static void hookSendBleModCmdResp(id self, SEL _cmd, id arg1, id arg2, id arg3, id arg4, id completion) {
+    // 四个对象参数：把 module 和 index 也记下来
+    NSString *m = @"";
+    NSString *ix = @"";
+    @try { m = [arg3 description] ?: @""; } @catch (__unused NSException *e) {}
+    @try { ix = [arg4 description] ?: @""; } @catch (__unused NSException *e) {}
+    NECarPlayHookLog(@"sendBleModuleCommandResponse:data:module:index:completion:", arg1, arg2);
+    os_log(gLog, "[CARPLAY] HOOK module=%{public}s index=%{public}s", m.UTF8String, ix.UTF8String);
+    if (origSendBleModCmdResp) origSendBleModCmdResp(self, _cmd, arg1, arg2, arg3, arg4, completion);
+}
 
 static void NECarPlayInstallHooks(void) {
     static BOOL installed = NO;
@@ -5164,11 +5186,25 @@ static void NECarPlayInstallHooks(void) {
                         (IMP)hookSendBleData, (IMP *)&origSendBleData);
         MSHookMessageEx(svcCls, NSSelectorFromString(@"sendBleDataHex:hex:completion:"),
                         (IMP)hookSendBleDataHex, (IMP *)&origSendBleDataHex);
+        MSHookMessageEx(svcCls, NSSelectorFromString(@"sendBleCommandResponse:data:completion:"),
+                        (IMP)hookSendBleCmdResp, (IMP *)&origSendBleCmdResp);
+        MSHookMessageEx(svcCls, NSSelectorFromString(@"sendBleModuleCommandResponse:data:module:index:completion:"),
+                        (IMP)hookSendBleModCmdResp, (IMP *)&origSendBleModCmdResp);
         installed = YES;
-        os_log(gLog, "[CARPLAY] Hook 已装：sendBleData / sendBleDataHex（手动点投屏时记参数）");
+        os_log(gLog, "[CARPLAY] Hook 已装：四个发送方法（手动点投屏时记参数）");
     } @catch (__unused NSException *e) {
         os_log(gLog, "[CARPLAY] Hook 安装失败");
     }
+}
+
+// v0.7.51：%ctor 时类可能还没加载，5 秒、15 秒后各重试装一次
+static void NECarPlayInstallHooksRetry(void) {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        NECarPlayInstallHooks();
+    });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        NECarPlayInstallHooks();
+    });
 }
 
 static void NECarPlayOpenNavi(void) {
@@ -8221,7 +8257,7 @@ static void NECheckSettingsButton(void) {
     aboutName.text = @"Ninebot pro+";
     aboutName.font = [UIFont boldSystemFontOfSize:16];
     UILabel *aboutVer = [UILabel new];
-    aboutVer.text = @"0.7.50";
+    aboutVer.text = @"0.7.51";
     aboutVer.font = [UIFont systemFontOfSize:15];
     aboutVer.textColor = [UIColor secondaryLabelColor];
     [aboutTitleRow addArrangedSubview:aboutName];
@@ -9556,7 +9592,9 @@ static void NEProbeStart(void) {
     NEInstallAuthCaptureHookIfNeeded();
 
     // v0.7.50：装 CarPlay 发送拦截（记 App 自己发 0x71 用的真实参数）
+    // v0.7.51：%ctor 时类可能还没加载，5 秒、15 秒后各重试一次
     NECarPlayInstallHooks();
+    NECarPlayInstallHooksRetry();
 
     // v0.3.9：有效期 9999 / 五个自定义显示项——开关开着就装 UILabel 钩子；主页已选自定义图就装图片钩子
     gValidity9999 = NEValidity9999();
