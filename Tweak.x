@@ -1,4 +1,4 @@
-// NinebotEnhance iOS v0.7.52 — 九号出行(cn.ninebot.segway) 投屏画面 HUD 叠加
+// NinebotEnhance iOS v0.7.53 — 九号出行(cn.ninebot.segway) 投屏画面 HUD 叠加
 //
 // v0.7.51：0.7.50 的 NECarPlayHook.json 没生成。两个可能：
 //   (a) Hook 没装上——%ctor 时 NBDynamicModuleService 类还没加载，
@@ -5107,6 +5107,16 @@ static void NECarPlayDeepProbe(NSMutableDictionary *dump) {
 // v0.7.50：拦截 Service 的发送方法，记下 App 自己发 0x71 用的真实参数
 // 用 MSHookMessageEx hook sendBleData / sendBleDataHex，
 // 只记参数（arg1 的类名与描述、arg2 的类名与描述/hex），然后调原方法，绝不改行为。
+// v0.7.53：0.7.52 定性：拦截装上了（"4 methods hooked"），用户点过投屏，
+//   但 calls 为空——九号开导航没走 Service 四个发送方法的 ObjC 层。
+//   原因可能是 Swift 内部调用绕过 ObjC 钩子，也可能根本没走这条路。
+//   本版换更底层拦截：hook CoreBluetooth 的 CBPeripheral
+//   writeValue:forCharacteristic:type:（ObjC 类，Swift 调它必走 objc_msgSend，
+//   钩子一定能拦到）。记特征 UUID、数据长度、前 64 字节 hex，
+//   确认点投屏到底有没有 BLE 写出、写到哪个特征。注意：这里看到的是
+//   V2Crypto 加密后的密文，不能直接重放，但能确认发送路径和特征。
+//   用户 16:40 确认：装 0.7.52 后至少等了 15 秒才点投屏，测试有效，
+//   空 calls 是实锤，不是时机问题。
 // v0.7.52：ne-diag.txt 里没有 [CARPLAY] 日志（那文件只是界面快照，我问错文件了）。
 //   本版把拦截状态也写进文件，不再只靠 os_log：NECarPlayHook.json 改成对象
 //   {"installed": true/false, "installTime": "...", "installNote": "...", "calls": [...]}
@@ -5205,6 +5215,26 @@ static void hookSendBleModCmdResp(id self, SEL _cmd, id arg1, id arg2, id arg3, 
     if (origSendBleModCmdResp) origSendBleModCmdResp(self, _cmd, arg1, arg2, arg3, arg4, completion);
 }
 
+// v0.7.53：底层 BLE 写拦截。CBPeripheral 是 ObjC 类，Swift 调 writeValue 必走
+//   objc_msgSend，钩子一定能拦到。记特征 UUID、数据长度、前 64 字节 hex。
+static void (*origCBWriteValue)(id, SEL, id, id, long long) = NULL;
+static void hookCBWriteValue(id self, SEL _cmd, id data, id characteristic, long long type) {
+    NSString *uuid = @"";
+    @try { uuid = [[characteristic valueForKey:@"UUID"] description] ?: @""; } @catch (__unused NSException *e) {}
+    NSString *hex = @"";
+    @try {
+        if ([data isKindOfClass:[NSData class]]) {
+            const uint8_t *b = (const uint8_t *)[(NSData *)data bytes];
+            NSUInteger len = [(NSData *)data length];
+            NSMutableString *h = [NSMutableString string];
+            for (NSUInteger i = 0; i < len && i < 64; i++) [h appendFormat:@"%02x", b[i]];
+            hex = [NSString stringWithFormat:@"len=%lu hex=%@", (unsigned long)len, h];
+        }
+    } @catch (__unused NSException *e) {}
+    NECarPlayHookLog(@"CBPeripheral.writeValue:forCharacteristic:type:", uuid, hex);
+    if (origCBWriteValue) origCBWriteValue(self, _cmd, data, characteristic, type);
+}
+
 static void NECarPlayInstallHooks(void) {
     static BOOL installed = NO;
     if (installed) return;
@@ -5223,9 +5253,15 @@ static void NECarPlayInstallHooks(void) {
                         (IMP)hookSendBleCmdResp, (IMP *)&origSendBleCmdResp);
         MSHookMessageEx(svcCls, NSSelectorFromString(@"sendBleModuleCommandResponse:data:module:index:completion:"),
                         (IMP)hookSendBleModCmdResp, (IMP *)&origSendBleModCmdResp);
+        // v0.7.53：底层 BLE 写拦截（CBPeripheral 是 ObjC 类，Swift 必走 objc_msgSend）
+        Class cbCls = NSClassFromString(@"CBPeripheral");
+        if (cbCls) {
+            MSHookMessageEx(cbCls, NSSelectorFromString(@"writeValue:forCharacteristic:type:"),
+                            (IMP)hookCBWriteValue, (IMP *)&origCBWriteValue);
+        }
         installed = YES;
-        os_log(gLog, "[CARPLAY] Hook 已装：四个发送方法（手动点投屏时记参数）");
-        NECarPlayHookWriteStatus(YES, @"4 methods hooked");
+        os_log(gLog, "[CARPLAY] Hook 已装：四个发送方法 + CBPeripheral.writeValue（手动点投屏时记参数）");
+        NECarPlayHookWriteStatus(YES, @"4 methods + CBPeripheral.writeValue hooked");
     } @catch (__unused NSException *e) {
         os_log(gLog, "[CARPLAY] Hook 安装失败");
         NECarPlayHookWriteStatus(NO, @"MSHookMessageEx exception");
@@ -8292,7 +8328,7 @@ static void NECheckSettingsButton(void) {
     aboutName.text = @"Ninebot pro+";
     aboutName.font = [UIFont boldSystemFontOfSize:16];
     UILabel *aboutVer = [UILabel new];
-    aboutVer.text = @"0.7.52";
+    aboutVer.text = @"0.7.53";
     aboutVer.font = [UIFont systemFontOfSize:15];
     aboutVer.textColor = [UIColor secondaryLabelColor];
     [aboutTitleRow addArrangedSubview:aboutName];
