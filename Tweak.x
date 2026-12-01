@@ -1,4 +1,4 @@
-// NinebotEnhance iOS v0.7.51 — 九号出行(cn.ninebot.segway) 投屏画面 HUD 叠加
+// NinebotEnhance iOS v0.7.52 — 九号出行(cn.ninebot.segway) 投屏画面 HUD 叠加
 //
 // v0.7.51：0.7.50 的 NECarPlayHook.json 没生成。两个可能：
 //   (a) Hook 没装上——%ctor 时 NBDynamicModuleService 类还没加载，
@@ -5107,11 +5107,36 @@ static void NECarPlayDeepProbe(NSMutableDictionary *dump) {
 // v0.7.50：拦截 Service 的发送方法，记下 App 自己发 0x71 用的真实参数
 // 用 MSHookMessageEx hook sendBleData / sendBleDataHex，
 // 只记参数（arg1 的类名与描述、arg2 的类名与描述/hex），然后调原方法，绝不改行为。
-// 写 Documents/NECarPlayHook.json（追加一条）。
+// v0.7.52：ne-diag.txt 里没有 [CARPLAY] 日志（那文件只是界面快照，我问错文件了）。
+//   本版把拦截状态也写进文件，不再只靠 os_log：NECarPlayHook.json 改成对象
+//   {"installed": true/false, "installTime": "...", "installNote": "...", "calls": [...]}
+//   装上/装不上都写文件；拦截到调用就往 calls 里追加。装上后点投屏，发回这个文件
+//   就能定性：installed=false 是没装上；installed=true 但 calls 为空，
+//   是九号没走这四个方法（Swift 内部调用可能绕过 ObjC 钩子），得换更底层拦截。
 static void (*origSendBleData)(id, SEL, id, id, id) = NULL;
 static void (*origSendBleDataHex)(id, SEL, id, id, id) = NULL;
 static void (*origSendBleCmdResp)(id, SEL, id, id, id) = NULL;
 static void (*origSendBleModCmdResp)(id, SEL, id, id, id, id, id) = NULL;
+
+static void NECarPlayHookWriteStatus(BOOL installed, NSString *note) {
+    @try {
+        NSString *dir = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+        if (!dir) return;
+        NSString *path = [dir stringByAppendingPathComponent:@"NECarPlayHook.json"];
+        NSMutableDictionary *obj = [NSMutableDictionary dictionary];
+        NSData *old = [NSData dataWithContentsOfFile:path];
+        if (old) {
+            id j = [NSJSONSerialization JSONObjectWithData:old options:0 error:nil];
+            if ([j isKindOfClass:[NSDictionary class]]) [obj addEntriesFromDictionary:j];
+        }
+        obj[@"installed"] = @(installed);
+        obj[@"installTime"] = [NSDate date].description;
+        obj[@"installNote"] = note ?: @"";
+        if (!obj[@"calls"]) obj[@"calls"] = [NSMutableArray array];
+        NSData *data = [NSJSONSerialization dataWithJSONObject:obj options:NSJSONWritingPrettyPrinted error:nil];
+        if (data) [data writeToFile:path atomically:YES];
+    } @catch (__unused NSException *e) {}
+}
 
 static void NECarPlayHookLog(NSString *method, id arg1, id arg2) {
     NSString *a1cls = arg1 ? NSStringFromClass([arg1 class]) : @"nil";
@@ -5137,18 +5162,22 @@ static void NECarPlayHookLog(NSString *method, id arg1, id arg2) {
         NSString *dir = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
         if (!dir) return;
         NSString *path = [dir stringByAppendingPathComponent:@"NECarPlayHook.json"];
-        NSMutableArray *arr = [NSMutableArray array];
+        NSMutableDictionary *obj = [NSMutableDictionary dictionary];
         NSData *old = [NSData dataWithContentsOfFile:path];
         if (old) {
             id j = [NSJSONSerialization JSONObjectWithData:old options:0 error:nil];
-            if ([j isKindOfClass:[NSArray class]]) [arr addObjectsFromArray:j];
+            if ([j isKindOfClass:[NSDictionary class]]) [obj addEntriesFromDictionary:j];
         }
+        NSMutableArray *arr = [obj[@"calls"] isKindOfClass:[NSArray class]]
+            ? [NSMutableArray arrayWithArray:obj[@"calls"]] : [NSMutableArray array];
         [arr addObject:@{@"method": method, @"arg1Class": a1cls, @"arg1": a1desc,
                           @"arg2Class": a2cls, @"arg2": a2desc,
                           @"time": [NSDate date].description}];
         // 只留近 50 条
         if (arr.count > 50) [arr removeObjectsInRange:NSMakeRange(0, arr.count - 50)];
-        NSData *data = [NSJSONSerialization dataWithJSONObject:arr options:NSJSONWritingPrettyPrinted error:nil];
+        obj[@"calls"] = arr;
+        if (!obj[@"installed"]) { obj[@"installed"] = @(YES); obj[@"installNote"] = @"hook fired"; }
+        NSData *data = [NSJSONSerialization dataWithJSONObject:obj options:NSJSONWritingPrettyPrinted error:nil];
         if (data) [data writeToFile:path atomically:YES];
     } @catch (__unused NSException *e) {}
 }
@@ -5180,7 +5209,11 @@ static void NECarPlayInstallHooks(void) {
     static BOOL installed = NO;
     if (installed) return;
     Class svcCls = NSClassFromString(@"NBDynamicModule.NBDynamicModuleService");
-    if (!svcCls) { os_log(gLog, "[CARPLAY] Hook：Service 类还没加载，稍后再装"); return; }
+    if (!svcCls) {
+        os_log(gLog, "[CARPLAY] Hook：Service 类还没加载，稍后再装");
+        NECarPlayHookWriteStatus(NO, @"Service class not loaded yet");
+        return;
+    }
     @try {
         MSHookMessageEx(svcCls, NSSelectorFromString(@"sendBleData:data:completion:"),
                         (IMP)hookSendBleData, (IMP *)&origSendBleData);
@@ -5192,8 +5225,10 @@ static void NECarPlayInstallHooks(void) {
                         (IMP)hookSendBleModCmdResp, (IMP *)&origSendBleModCmdResp);
         installed = YES;
         os_log(gLog, "[CARPLAY] Hook 已装：四个发送方法（手动点投屏时记参数）");
+        NECarPlayHookWriteStatus(YES, @"4 methods hooked");
     } @catch (__unused NSException *e) {
         os_log(gLog, "[CARPLAY] Hook 安装失败");
+        NECarPlayHookWriteStatus(NO, @"MSHookMessageEx exception");
     }
 }
 
@@ -8257,7 +8292,7 @@ static void NECheckSettingsButton(void) {
     aboutName.text = @"Ninebot pro+";
     aboutName.font = [UIFont boldSystemFontOfSize:16];
     UILabel *aboutVer = [UILabel new];
-    aboutVer.text = @"0.7.51";
+    aboutVer.text = @"0.7.52";
     aboutVer.font = [UIFont systemFontOfSize:15];
     aboutVer.textColor = [UIColor secondaryLabelColor];
     [aboutTitleRow addArrangedSubview:aboutName];
