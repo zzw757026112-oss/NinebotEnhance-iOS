@@ -1,5 +1,15 @@
-// NinebotEnhance iOS v0.7.45 — 九号出行(cn.ninebot.segway) 投屏画面 HUD 叠加
+// NinebotEnhance iOS v0.7.46 — 九号出行(cn.ninebot.segway) 投屏画面 HUD 叠加
 //
+// v0.7.46：0.7.45 类表找到关键线索：
+//   - NBDynamicModule.DynamicTool 确实在类表里，但方法全是纯 Swift（runtime dump 为空），
+//     且 objc_getClass 用 mangled 名 _TtC15NBDynamicModule11DynamicTool 拿不到
+//     （类表里登记的是点分名 NBDynamicModule.DynamicTool）。
+//   - NBDynamicModule.NBDynamicModuleService 才是 6.10.13 的 BLE 发送入口：
+//     单例 shared，方法 sendBleData:data:completion: / sendBleDataHex:hex:completion: /
+//     sendBleCommandResponse:data:completion: / sendBleModuleCommandResponse:data:module:index:completion:
+//     全部 @objc 可见。
+//   本版：DynamicTool 拿不到时改走 NBDynamicModuleService，dump 发送方法的类型编码，
+//   写进 NECarPlayProbe.json。
 // v0.7.45：DynamicTool 在 6.10.13 里拿不到（0.7.44 诊断 status=no_tool）。
 //   RE 基于 6.10.9，6.10.13 上类名可能变了。改成运行时全量找类：
 //   扫全部类名，含 dynamic/ble/bluetooth/tool/command/vehicle 的都记下来，
@@ -4889,12 +4899,57 @@ static void NECarPlayDumpClasses(void) {
     } @catch (__unused NSException *e) {}
 }
 
+// v0.7.46：走 NBDynamicModuleService（6.10.13 的 BLE 发送入口）
+// 拿单例 shared，dump 四个发送方法的类型编码，写进 probe 字典，返回是否拿到单例。
+static BOOL NECarPlayProbeService(NSMutableDictionary *dump) {
+    Class svcCls = NSClassFromString(@"NBDynamicModule.NBDynamicModuleService");
+    if (!svcCls) {
+        os_log(gLog, "[CARPLAY] NBDynamicModuleService 类不存在");
+        dump[@"serviceClass"] = @"missing";
+        return NO;
+    }
+    dump[@"serviceClass"] = @"found";
+    id svc = nil;
+    SEL sharedSel = NSSelectorFromString(@"shared");
+    if ([svcCls respondsToSelector:sharedSel]) {
+        @try { svc = ((id (*)(id, SEL))objc_msgSend)(svcCls, sharedSel); } @catch (__unused NSException *e) {}
+    }
+    if (!svc) {
+        os_log(gLog, "[CARPLAY] NBDynamicModuleService 单例拿不到");
+        dump[@"serviceSingleton"] = @"missing";
+        return NO;
+    }
+    dump[@"serviceSingleton"] = @"found";
+    os_log(gLog, "[CARPLAY] NBDynamicModuleService 单例拿到：%{public}s", [[svc description] UTF8String]);
+    // dump 四个发送方法的类型编码
+    NSMutableDictionary<NSString *, NSString *> *encs = [NSMutableDictionary dictionary];
+    NSArray<NSString *> *names = @[@"sendBleData:data:completion:",
+                                   @"sendBleDataHex:hex:completion:",
+                                   @"sendBleCommandResponse:data:completion:",
+                                   @"sendBleModuleCommandResponse:data:module:index:completion:"];
+    for (NSString *nm in names) {
+        Method m = class_getInstanceMethod(svcCls, NSSelectorFromString(nm));
+        if (m) {
+            const char *enc = method_getTypeEncoding(m);
+            NSString *encStr = enc ? [NSString stringWithUTF8String:enc] : @"?";
+            encs[nm] = encStr;
+            os_log(gLog, "[CARPLAY]   %{public}s 类型 %{public}s", nm.UTF8String, encStr.UTF8String);
+        } else {
+            encs[nm] = @"missing";
+            os_log(gLog, "[CARPLAY]   %{public}s 不存在", nm.UTF8String);
+        }
+    }
+    dump[@"serviceSendEncodings"] = encs;
+    return YES;
+}
+
 static void NECarPlayOpenNavi(void) {
     // 在主队列跑。先找 DynamicTool，再找发送方法与开导航的命令，全程 @try，绝不崩。
     // v0.7.44：诊断文件必写（不管找没找到），含状态与原因，方便回传确认。
     os_log(gLog, "[CARPLAY] 打开导航投屏（发 0x71）：开始");
     NSMutableArray<NSString *> *sendLike = [NSMutableArray array];
     NSMutableArray *commandKeys = [NSMutableArray array];
+    NSMutableDictionary *svcDump = [NSMutableDictionary dictionary];
     NSString *status = @"ok";
     NSString *reason = @"";
     id tool = NECarPlayFindDynamicTool();
@@ -4902,6 +4957,9 @@ static void NECarPlayOpenNavi(void) {
         status = @"no_tool";
         reason = @"DynamicTool 单例拿不到（类不存在或单例入口不对）";
         os_log(gLog, "[CARPLAY] %{public}s", reason.UTF8String);
+        // v0.7.46：先走 NBDynamicModuleService（6.10.13 的 BLE 发送入口），再全量找类
+        BOOL svcOK = NECarPlayProbeService(svcDump);
+        if (svcOK) { status = @"service_found"; reason = @"DynamicTool 拿不到，但 NBDynamicModuleService 单例已拿到，见 serviceSendEncodings"; }
         NECarPlayDumpClasses(); // v0.7.45：拿不到就全量找类，看 6.10.13 里改名成什么了
     } else {
         // 1. 方法列表：找含 send / write / command 的选择器
@@ -4970,6 +5028,7 @@ static void NECarPlayOpenNavi(void) {
                                    @"reason": reason,
                                    @"sendLikeMethods": sendLike,
                                    @"commandKeys": commandKeys,
+                                   @"service": svcDump,
                                    @"time": [NSDate date].description};
             NSData *data = [NSJSONSerialization dataWithJSONObject:dump options:NSJSONWritingPrettyPrinted error:nil];
             if (data) {
@@ -7921,7 +7980,7 @@ static void NECheckSettingsButton(void) {
     aboutName.text = @"Ninebot pro+";
     aboutName.font = [UIFont boldSystemFontOfSize:16];
     UILabel *aboutVer = [UILabel new];
-    aboutVer.text = @"0.7.45";
+    aboutVer.text = @"0.7.46";
     aboutVer.font = [UIFont systemFontOfSize:15];
     aboutVer.textColor = [UIColor secondaryLabelColor];
     [aboutTitleRow addArrangedSubview:aboutName];
