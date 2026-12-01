@@ -1,5 +1,11 @@
-// NinebotEnhance iOS v0.7.49 — 九号出行(cn.ninebot.segway) 投屏画面 HUD 叠加
+// NinebotEnhance iOS v0.7.50 — 九号出行(cn.ninebot.segway) 投屏画面 HUD 叠加
 //
+// v0.7.50：0.7.49 深挖结论：Service 无 ivar（无命令表可读）、
+//   NaviBleCommandHeper 无 @objc 方法、Service 只有 4 个 BLE 发送方法。
+//   sendBleData:@(0x71) 没反应，说明 arg1 不是 NSNumber。
+//   改走拦截：hook Service 的 sendBleData/sendBleDataHex，
+//   用户手动点九号 App 里的投屏按钮时，把 App 自己发 0x71 用的真实参数记下来，
+//   写 Documents/NECarPlayHook.json，下版照抄这套参数发。
 // v0.7.49：0.7.48 不闪退了，但发 0x71 仪表没反应、手机也没连仪表 Wi-Fi。
 //   说明 sendBleData:@(0x71) 没真发出去——arg1 很可能不是 NSNumber，
 //   而是命令名（NSString），Service 按名查命令表，NSNumber 查不到就静默不发。
@@ -5092,9 +5098,84 @@ static void NECarPlayDeepProbe(NSMutableDictionary *dump) {
     }
 }
 
+// v0.7.50：拦截 Service 的发送方法，记下 App 自己发 0x71 用的真实参数
+// 用 MSHookMessageEx hook sendBleData / sendBleDataHex，
+// 只记参数（arg1 的类名与描述、arg2 的类名与描述/hex），然后调原方法，绝不改行为。
+// 写 Documents/NECarPlayHook.json（追加一条）。
+static void (*origSendBleData)(id, SEL, id, id, id) = NULL;
+static void (*origSendBleDataHex)(id, SEL, id, id, id) = NULL;
+
+static void NECarPlayHookLog(NSString *method, id arg1, id arg2) {
+    NSString *a1cls = arg1 ? NSStringFromClass([arg1 class]) : @"nil";
+    NSString *a1desc = @"";
+    NSString *a2cls = arg2 ? NSStringFromClass([arg2 class]) : @"nil";
+    NSString *a2desc = @"";
+    @try { a1desc = [arg1 description] ?: @""; } @catch (__unused NSException *e) {}
+    @try {
+        if ([arg2 isKindOfClass:[NSData class]]) {
+            const uint8_t *b = (const uint8_t *)[(NSData *)arg2 bytes];
+            NSUInteger len = [(NSData *)arg2 length];
+            NSMutableString *hex = [NSMutableString string];
+            for (NSUInteger i = 0; i < len && i < 64; i++) [hex appendFormat:@"%02x", b[i]];
+            a2desc = hex;
+        } else {
+            a2desc = [arg2 description] ?: @"";
+        }
+    } @catch (__unused NSException *e) {}
+    // 只记含 0x71 / 113 / navi / cast / 投屏 相关的，或全部记（量小，全记）
+    os_log(gLog, "[CARPLAY] HOOK %{public}s arg1(%{public}s)=%{public}s arg2(%{public}s)=%{public}s",
+           method.UTF8String, a1cls.UTF8String, a1desc.UTF8String, a2cls.UTF8String, a2desc.UTF8String);
+    @try {
+        NSString *dir = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+        if (!dir) return;
+        NSString *path = [dir stringByAppendingPathComponent:@"NECarPlayHook.json"];
+        NSMutableArray *arr = [NSMutableArray array];
+        NSData *old = [NSData dataWithContentsOfFile:path];
+        if (old) {
+            id j = [NSJSONSerialization JSONObjectWithData:old options:0 error:nil];
+            if ([j isKindOfClass:[NSArray class]]) [arr addObjectsFromArray:j];
+        }
+        [arr addObject:@{@"method": method, @"arg1Class": a1cls, @"arg1": a1desc,
+                          @"arg2Class": a2cls, @"arg2": a2desc,
+                          @"time": [NSDate date].description}];
+        // 只留近 50 条
+        if (arr.count > 50) [arr removeObjectsInRange:NSMakeRange(0, arr.count - 50)];
+        NSData *data = [NSJSONSerialization dataWithJSONObject:arr options:NSJSONWritingPrettyPrinted error:nil];
+        if (data) [data writeToFile:path atomically:YES];
+    } @catch (__unused NSException *e) {}
+}
+
+static void hookSendBleData(id self, SEL _cmd, id arg1, id arg2, id completion) {
+    NECarPlayHookLog(@"sendBleData:data:completion:", arg1, arg2);
+    if (origSendBleData) origSendBleData(self, _cmd, arg1, arg2, completion);
+}
+static void hookSendBleDataHex(id self, SEL _cmd, id arg1, id arg2, id completion) {
+    NECarPlayHookLog(@"sendBleDataHex:hex:completion:", arg1, arg2);
+    if (origSendBleDataHex) origSendBleDataHex(self, _cmd, arg1, arg2, completion);
+}
+
+static void NECarPlayInstallHooks(void) {
+    static BOOL installed = NO;
+    if (installed) return;
+    Class svcCls = NSClassFromString(@"NBDynamicModule.NBDynamicModuleService");
+    if (!svcCls) { os_log(gLog, "[CARPLAY] Hook：Service 类还没加载，稍后再装"); return; }
+    @try {
+        MSHookMessageEx(svcCls, NSSelectorFromString(@"sendBleData:data:completion:"),
+                        (IMP)hookSendBleData, (IMP *)&origSendBleData);
+        MSHookMessageEx(svcCls, NSSelectorFromString(@"sendBleDataHex:hex:completion:"),
+                        (IMP)hookSendBleDataHex, (IMP *)&origSendBleDataHex);
+        installed = YES;
+        os_log(gLog, "[CARPLAY] Hook 已装：sendBleData / sendBleDataHex（手动点投屏时记参数）");
+    } @catch (__unused NSException *e) {
+        os_log(gLog, "[CARPLAY] Hook 安装失败");
+    }
+}
+
 static void NECarPlayOpenNavi(void) {
     // 在主队列跑。先找 DynamicTool，再找发送方法与开导航的命令，全程 @try，绝不崩。
     // v0.7.44：诊断文件必写（不管找没找到），含状态与原因，方便回传确认。
+    // v0.7.50：确保拦截已装（%ctor 时类可能还没加载，这里再补装一次）
+    NECarPlayInstallHooks();
     os_log(gLog, "[CARPLAY] 打开导航投屏（发 0x71）：开始");
     NSMutableArray<NSString *> *sendLike = [NSMutableArray array];
     NSMutableArray *commandKeys = [NSMutableArray array];
@@ -8140,7 +8221,7 @@ static void NECheckSettingsButton(void) {
     aboutName.text = @"Ninebot pro+";
     aboutName.font = [UIFont boldSystemFontOfSize:16];
     UILabel *aboutVer = [UILabel new];
-    aboutVer.text = @"0.7.49";
+    aboutVer.text = @"0.7.50";
     aboutVer.font = [UIFont systemFontOfSize:15];
     aboutVer.textColor = [UIColor secondaryLabelColor];
     [aboutTitleRow addArrangedSubview:aboutName];
@@ -9473,6 +9554,9 @@ static void NEProbeStart(void) {
 
     // v0.4.0 自动签到：装 NSURLSession 只读观察钩子（抓 App 自己的 Authorization）
     NEInstallAuthCaptureHookIfNeeded();
+
+    // v0.7.50：装 CarPlay 发送拦截（记 App 自己发 0x71 用的真实参数）
+    NECarPlayInstallHooks();
 
     // v0.3.9：有效期 9999 / 五个自定义显示项——开关开着就装 UILabel 钩子；主页已选自定义图就装图片钩子
     gValidity9999 = NEValidity9999();
