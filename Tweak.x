@@ -1,5 +1,11 @@
-// NinebotEnhance iOS v0.7.48 — 九号出行(cn.ninebot.segway) 投屏画面 HUD 叠加
+// NinebotEnhance iOS v0.7.49 — 九号出行(cn.ninebot.segway) 投屏画面 HUD 叠加
 //
+// v0.7.49：0.7.48 不闪退了，但发 0x71 仪表没反应、手机也没连仪表 Wi-Fi。
+//   说明 sendBleData:@(0x71) 没真发出去——arg1 很可能不是 NSNumber，
+//   而是命令名（NSString），Service 按名查命令表，NSNumber 查不到就静默不发。
+//   本版深挖：dump Service 全部方法 + ivar（找命令表）、
+//   dump Vehicle.NaviBleCommandHeper（导航 BLE 命令助手）的方法，
+//   写进 NECarPlayProbe.json 的 deep 字段，确认正确的发命令姿势。
 // v0.7.48：0.7.47 点手动按钮九号 App 闪退。最可能原因：completion 传了 nil，
 //   Service 的 Swift 实现不判空直接调 completion，调 nil block 崩。
 //   改成传一个真实的空回调（只记日志），参数不变（@(0x71) + [1]）。
@@ -4988,6 +4994,104 @@ static BOOL NECarPlaySend071(void) {
     }
 }
 
+// v0.7.49：深挖 Service 与导航命令助手，确认正确的发命令姿势
+// dump Service 全部实例方法、ivar 名、NaviBleCommandHeper 的方法，写进 dump 字典。
+static void NECarPlayDeepProbe(NSMutableDictionary *dump) {
+    Class svcCls = NSClassFromString(@"NBDynamicModule.NBDynamicModuleService");
+    if (!svcCls) { dump[@"deepService"] = @"missing"; return; }
+    id svc = nil;
+    SEL sharedSel = NSSelectorFromString(@"shared");
+    if ([svcCls respondsToSelector:sharedSel]) {
+        @try { svc = ((id (*)(id, SEL))objc_msgSend)(svcCls, sharedSel); } @catch (__unused NSException *e) {}
+    }
+    if (!svc) { dump[@"deepService"] = @"no_singleton"; return; }
+    // 全部实例方法
+    NSMutableArray<NSString *> *allMethods = [NSMutableArray array];
+    unsigned int n = 0;
+    Method *ms = class_copyMethodList(svcCls, &n);
+    if (ms) {
+        for (unsigned int i = 0; i < n; i++) {
+            const char *s = sel_getName(method_getName(ms[i]));
+            if (s) [allMethods addObject:[NSString stringWithUTF8String:s]];
+        }
+        free(ms);
+    }
+    dump[@"serviceAllMethods"] = allMethods;
+    os_log(gLog, "[CARPLAY] Service 全部方法 %lu 个", (unsigned long)allMethods.count);
+    // ivar 名（找命令表）
+    NSMutableArray<NSString *> *ivars = [NSMutableArray array];
+    NSMutableDictionary<NSString *, NSString *> *ivarTypes = [NSMutableDictionary dictionary];
+    unsigned int ivn = 0;
+    Ivar *ivs = class_copyIvarList(svcCls, &ivn);
+    for (unsigned int i = 0; ivs && i < ivn; i++) {
+        NSString *nm = [NSString stringWithUTF8String:ivar_getName(ivs[i])] ?: @"";
+        const char *t = ivar_getTypeEncoding(ivs[i]);
+        [ivars addObject:nm];
+        ivarTypes[nm] = t ? [NSString stringWithUTF8String:t] : @"?";
+    }
+    if (ivs) free(ivs);
+    dump[@"serviceIvars"] = ivars;
+    dump[@"serviceIvarTypes"] = ivarTypes;
+    os_log(gLog, "[CARPLAY] Service ivar %lu 个", (unsigned long)ivars.count);
+    // 命令表：如果某个 ivar 是字典，读它的键
+    for (NSString *nm in ivars) {
+        NSString *lower = nm.lowercaseString;
+        if (![lower containsString:@"command"] && ![lower containsString:@"dict"] &&
+            ![lower containsString:@"map"] && ![lower containsString:@"table"]) continue;
+        Ivar iv = class_getInstanceVariable(svcCls, nm.UTF8String);
+        if (!iv) continue;
+        const char *t = ivar_getTypeEncoding(iv);
+        if (!t || t[0] != '@') continue;
+        @try {
+            id v = object_getIvar(svc, iv);
+            if ([v isKindOfClass:[NSDictionary class]]) {
+                NSArray *keys = [(NSDictionary *)v allKeys];
+                dump[[NSString stringWithFormat:@"cmdDict_%@", nm]] = keys;
+                os_log(gLog, "[CARPLAY] 命令表 %{public}s 共 %lu 个键", nm.UTF8String, (unsigned long)keys.count);
+                for (id k in keys) {
+                    NSString *ks = [k description];
+                    NSString *kl = ks.lowercaseString;
+                    if ([kl containsString:@"navi"] || [kl containsString:@"cast"] ||
+                        [kl containsString:@"projection"] || [kl containsString:@"screen"] ||
+                        [kl containsString:@"open"] || [kl containsString:@"71"] ||
+                        [kl containsString:@"113"]) {
+                        os_log(gLog, "[CARPLAY]   ⭐ 可能的开导航命令键：%{public}s", ks.UTF8String);
+                    }
+                }
+            }
+        } @catch (__unused NSException *e) {}
+    }
+    // 导航 BLE 命令助手
+    Class naviCls = NSClassFromString(@"Vehicle.NaviBleCommandHeper");
+    if (naviCls) {
+        NSMutableArray<NSString *> *naviMethods = [NSMutableArray array];
+        NSMutableArray<NSString *> *naviClassMethods = [NSMutableArray array];
+        unsigned int nn = 0;
+        Method *nms = class_copyMethodList(naviCls, &nn);
+        if (nms) {
+            for (unsigned int i = 0; i < nn; i++) {
+                const char *s = sel_getName(method_getName(nms[i]));
+                if (s) [naviMethods addObject:[NSString stringWithUTF8String:s]];
+            }
+            free(nms);
+        }
+        Method *cnms = class_copyMethodList(object_getClass(naviCls), &nn);
+        if (cnms) {
+            for (unsigned int i = 0; i < nn; i++) {
+                const char *s = sel_getName(method_getName(cnms[i]));
+                if (s) [naviClassMethods addObject:[NSString stringWithUTF8String:s]];
+            }
+            free(cnms);
+        }
+        dump[@"naviHelperMethods"] = naviMethods;
+        dump[@"naviHelperClassMethods"] = naviClassMethods;
+        os_log(gLog, "[CARPLAY] NaviBleCommandHeper 实例方法 %lu 个，类方法 %lu 个",
+               (unsigned long)naviMethods.count, (unsigned long)naviClassMethods.count);
+    } else {
+        dump[@"naviHelper"] = @"missing";
+    }
+}
+
 static void NECarPlayOpenNavi(void) {
     // 在主队列跑。先找 DynamicTool，再找发送方法与开导航的命令，全程 @try，绝不崩。
     // v0.7.44：诊断文件必写（不管找没找到），含状态与原因，方便回传确认。
@@ -4995,6 +5099,7 @@ static void NECarPlayOpenNavi(void) {
     NSMutableArray<NSString *> *sendLike = [NSMutableArray array];
     NSMutableArray *commandKeys = [NSMutableArray array];
     NSMutableDictionary *svcDump = [NSMutableDictionary dictionary];
+    NSMutableDictionary *deepDump = [NSMutableDictionary dictionary];
     NSString *status = @"ok";
     NSString *reason = @"";
     id tool = NECarPlayFindDynamicTool();
@@ -5007,6 +5112,8 @@ static void NECarPlayOpenNavi(void) {
         if (svcOK) {
             status = @"service_found";
             reason = @"DynamicTool 拿不到，但 NBDynamicModuleService 单例已拿到，见 serviceSendEncodings";
+            // v0.7.49：先深挖正确的发命令姿势（Service 方法/命令表/导航助手），再发
+            NECarPlayDeepProbe(deepDump);
             // v0.7.47：Service 拿到了，直接实发 0x71（开导航投屏）
             BOOL sent = NECarPlaySend071();
             if (sent) { status = @"send_attempted"; reason = @"已调 sendBleData:@(0x71) data:[1]，看仪表是否开导航投屏"; }
@@ -5081,6 +5188,7 @@ static void NECarPlayOpenNavi(void) {
                                    @"sendLikeMethods": sendLike,
                                    @"commandKeys": commandKeys,
                                    @"service": svcDump,
+                                   @"deep": deepDump,
                                    @"time": [NSDate date].description};
             NSData *data = [NSJSONSerialization dataWithJSONObject:dump options:NSJSONWritingPrettyPrinted error:nil];
             if (data) {
@@ -8032,7 +8140,7 @@ static void NECheckSettingsButton(void) {
     aboutName.text = @"Ninebot pro+";
     aboutName.font = [UIFont boldSystemFontOfSize:16];
     UILabel *aboutVer = [UILabel new];
-    aboutVer.text = @"0.7.48";
+    aboutVer.text = @"0.7.49";
     aboutVer.font = [UIFont systemFontOfSize:15];
     aboutVer.textColor = [UIColor secondaryLabelColor];
     [aboutTitleRow addArrangedSubview:aboutName];
