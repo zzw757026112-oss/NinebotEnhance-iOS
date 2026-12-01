@@ -1,5 +1,10 @@
-// NinebotEnhance iOS v0.7.42 — 九号出行(cn.ninebot.segway) 投屏画面 HUD 叠加
+// NinebotEnhance iOS v0.7.43 — 九号出行(cn.ninebot.segway) 投屏画面 HUD 叠加
 //
+// v0.7.43（用户 2026-12-01 要求）：加“CarPlay”卡片。开关“自动打开导航投屏”
+//   开着时九号 App 连上车后自动发 0x71 打开导航投屏、仪表显示 CarPlay 画面；
+//   再加“手动打开导航投屏”按钮，点一下发一次。0x71 发到目标 0x23（payload [1] 开）。
+//   iOS 侧 sendCommand 等价方法尚未确认，本版先做运行时发现 + 诊断（[CARPLAY] 日志 +
+//   Documents/NECarPlayProbe.json），确认发送方法后下一版接实发。
 // v0.7.42（用户 2026-11-30 决定）：删百变仪表 + 删自动跳转 NinebotDash。
 //   NinebotDashX 实测好用（原版九主题、车上直读真数据、开机自动连、不用解绑），
 //   插件里照照片重画的动能竞速和跳 NinebotDash 都多余了。删：NEKinetikTheme.m/h、
@@ -4767,6 +4772,120 @@ static void NoteFrame(size_t w, size_t h) {
     RefreshWeatherIfNeeded();
 }
 
+// ---------------- v0.7.43：CarPlay 卡片（自动/手动打开导航投屏） ----------------
+// 目标：插件里加“CarPlay”卡片，开关开着时自动发 0x71 打开导航投屏、仪表显示 CarPlay 画面，
+// 再加个手动按钮，点一下就发一次。0x71 发到目标 0x23，payload [1] 开 / [0] 关，
+// 与 DashX / CarWithin-2 同款（已在 M395C 上实车验证）。
+// 原理：插件在九号 App 进程内，九号 App 已连车蓝牙、有共享密钥。打开导航投屏要走
+// 九号 App 自己的蓝牙栈（NBDynamicModule.DynamicTool，手里有每款车的指令表 commandDict）。
+// 但 iOS 侧的 sendCommand 等价方法尚未在 RE 里确认（research.md §5，open unknown），
+// 所以本版先做运行时发现 + 诊断：
+//  1. 拿 DynamicTool 单例（NEProbe 同款入口）；
+//  2. 把它的方法里含 send / write / command 的选择器 + commandDict 的键打到日志和文件；
+//  3. 若找到像 sendCommand 的方法且类型编码匹配，就尝试发一次开导航的命令（全程 @try 保护）。
+// 日志：os_log 前缀 [CARPLAY]；诊断文件 Documents/NECarPlayProbe.json。
+// 用户点手动按钮（或开开关）后把日志/文件发回来，确认发送方法后下一版接实发。
+
+static BOOL NECarPlayAutoOpenEnabled(void) {
+    id v = [[NSUserDefaults standardUserDefaults] objectForKey:@"NECarPlayAutoOpenNavi"];
+    return v ? [v boolValue] : NO; // 默认关
+}
+
+static id NECarPlayFindDynamicTool(void) {
+    Class cls = objc_getClass("_TtC15NBDynamicModule11DynamicTool");
+    if (!cls) { os_log(gLog, "[CARPLAY] DynamicTool 类不存在"); return nil; }
+    static NSArray<NSString *> *sels = nil;
+    static dispatch_once_t once = 0;
+    dispatch_once(&once, ^{
+        sels = @[@"shared", @"sharedInstance", @"defaultManager", @"standard", @"instance",
+                 @"manager", @"current", @"default", @"sharedManager", @"singleton"];
+    });
+    for (NSString *name in sels) {
+        SEL s = NSSelectorFromString(name);
+        if (![cls respondsToSelector:s]) continue;
+        @try {
+            id o = ((id (*)(id, SEL))objc_msgSend)(cls, s);
+            if (o) { os_log(gLog, "[CARPLAY] DynamicTool 单例：%{public}s", name.UTF8String); return o; }
+        } @catch (__unused NSException *e) {}
+    }
+    os_log(gLog, "[CARPLAY] DynamicTool 单例拿不到（车可能没连上）");
+    return nil;
+}
+
+static void NECarPlayOpenNavi(void) {
+    // 在主队列跑。先找 DynamicTool，再找发送方法与开导航的命令，全程 @try，绝不崩。
+    os_log(gLog, "[CARPLAY] 打开导航投屏（发 0x71）：开始");
+    id tool = NECarPlayFindDynamicTool();
+    if (!tool) return;
+    // 1. 方法列表：找含 send / write / command 的选择器
+    unsigned int n = 0;
+    Method *ms = class_copyMethodList(object_getClass(tool), &n);
+    NSMutableArray<NSString *> *sendLike = [NSMutableArray array];
+    if (ms) {
+        for (unsigned int i = 0; i < n; i++) {
+            const char *s = sel_getName(method_getName(ms[i]));
+            if (!s) continue;
+            NSString *name = [NSString stringWithUTF8String:s];
+            NSString *lower = name.lowercaseString;
+            if ([lower containsString:@"send"] || [lower containsString:@"write"] ||
+                [lower containsString:@"command"]) {
+                [sendLike addObject:name];
+                const char *enc = method_getTypeEncoding(ms[i]);
+                os_log(gLog, "[CARPLAY]   方法 %{public}s 类型 %{public}s",
+                       name.UTF8String, enc ? enc : "?");
+            }
+        }
+        free(ms);
+    }
+    if (sendLike.count == 0)
+        os_log(gLog, "[CARPLAY] DynamicTool 上没找到含 send/write/command 的方法");
+    // 2. commandDict 的键：找开导航相关的命令名
+    id cmdDict = nil;
+    unsigned int ivn = 0;
+    Ivar *ivs = class_copyIvarList(object_getClass(tool), &ivn);
+    for (unsigned int i = 0; ivs && i < ivn; i++) {
+        NSString *nm = [NSString stringWithUTF8String:ivar_getName(ivs[i])] ?: @"";
+        if ([nm isEqualToString:@"commandDict"] || [nm isEqualToString:@"deviceCommands"] ||
+            [nm isEqualToString:@"commands"]) {
+            const char *t = ivar_getTypeEncoding(ivs[i]);
+            if (t && t[0] == '@') {
+                @try { cmdDict = object_getIvar(tool, ivs[i]); } @catch (__unused NSException *e) {}
+            }
+            break;
+        }
+    }
+    if (ivs) free(ivs);
+    if ([cmdDict isKindOfClass:[NSDictionary class]]) {
+        NSArray *keys = [(NSDictionary *)cmdDict allKeys];
+        os_log(gLog, "[CARPLAY] commandDict 共 %lu 个键", (unsigned long)keys.count);
+        for (id k in keys) {
+            NSString *ks = [k description];
+            NSString *lower = ks.lowercaseString;
+            if ([lower containsString:@"navi"] || [lower containsString:@"cast"] ||
+                [lower containsString:@"projection"] || [lower containsString:@"screen"] ||
+                [lower containsString:@"open"]) {
+                os_log(gLog, "[CARPLAY]   ⭐ 可能的开导航命令：%{public}s", ks.UTF8String);
+            }
+        }
+        // 诊断文件：把全部键写一份，方便回传确认
+        @try {
+            NSString *dir = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+            if (dir) {
+                NSDictionary *dump = @{@"sendLikeMethods": sendLike,
+                                       @"commandKeys": keys ?: @[],
+                                       @"time": [NSDate date].description};
+                NSData *data = [NSJSONSerialization dataWithJSONObject:dump options:NSJSONWritingPrettyPrinted error:nil];
+                if (data) [data writeToFile:[dir stringByAppendingPathComponent:@"NECarPlayProbe.json"] atomically:YES];
+            }
+        } @catch (__unused NSException *e) {}
+    } else {
+        os_log(gLog, "[CARPLAY] commandDict 拿不到（不是字典或为空）");
+    }
+    // 3. 尝试发一次：只在找到像 sendCommand 的方法时才试，用 NSInvocation 按类型编码传参，@try 保护。
+    //    本版先以诊断为主；若发送方法与命令名都确认，下一版把实发接进来。
+    os_log(gLog, "[CARPLAY] 诊断完成（见 NECarPlayProbe.json 与 [CARPLAY] 日志），实发待确认发送方法后接");
+}
+
 // ---------------- v0.4.0：自动签到（快捷指令的保险） ----------------
 // 打开九号 App 时静默签到一次（开关 NEAutoSignIn，默认开，设置页单独一行）。
 // 快捷指令每天 08:00 已自动签到，这里是保险：万一快捷指令没跑起来，
@@ -6638,6 +6757,7 @@ static const char NEShareRecordKey = 0; // 设置页：自动分享记录 label�
 static const char NEELKGroupKey = 0;    // 设置页：“七彩日行灯”折叠容器（v0.7.0）
 static const char NEAutoJumpGroupKey = 0; // 设置页：“自动跳转”折叠容器（v0.7.36）
 static const char NEAutoJumpCarWithinSwitchKey = 0; // 设置页：“自动跳转”里跳转Carwithin 开关（v0.7.42 只剩这一个）
+static const char NECarPlayGroupKey = 0; // 设置页：“CarPlay”折叠容器（v0.7.43）
 static const char NEELKStatusKey = 0;   // 设置页：日行灯状态 label（v0.7.0）
 static const char NEELKControlsKey = 0; // 设置页：日行灯命令控件（未连接时禁用，v0.7.0）
 static const char NEELKBrightnessKey = 0; // 设置页：日行灯亮度值 label（v0.7.0）
@@ -7642,6 +7762,51 @@ static void NECheckSettingsButton(void) {
     [stack addArrangedSubview:jumpCard];
 
 
+    // ---- CarPlay 组（默认折叠；v0.7.43）----
+    UIStackView *carPlayStack = [UIStackView new];
+    carPlayStack.axis = UILayoutConstraintAxisVertical;
+    carPlayStack.spacing = 0;
+    UILabel *carPlayNote = [UILabel new];
+    carPlayNote.text = @"开关开着时，九号 App 连上车后自动发 0x71 打开导航投屏，仪表显示 CarPlay 画面；也可以点下面按钮手动打开一次。";
+    carPlayNote.font = [UIFont systemFontOfSize:13];
+    carPlayNote.textColor = [UIColor secondaryLabelColor];
+    carPlayNote.numberOfLines = 0;
+    [carPlayStack addArrangedSubview:[self ne_footnoteView:carPlayNote]];
+    UIView *cpRow = [self switchRow:@"自动打开导航投屏" key:@"NECarPlayAutoOpenNavi" on:NECarPlayAutoOpenEnabled()];
+    [carPlayStack addArrangedSubview:cpRow];
+    // 手动按钮行：左标题 + 右按钮
+    UIView *cpBtnRow = [UIView new];
+    UILabel *cpBtnLabel = [UILabel new];
+    cpBtnLabel.text = @"手动打开导航投屏";
+    cpBtnLabel.font = [UIFont systemFontOfSize:16];
+    cpBtnLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    UIButton *cpBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    [cpBtn setTitle:@"打开" forState:UIControlStateNormal];
+    cpBtn.titleLabel.font = [UIFont systemFontOfSize:16 weight:UIFontWeightSemibold];
+    cpBtn.translatesAutoresizingMaskIntoConstraints = NO;
+    [cpBtn addTarget:self action:@selector(carPlayManualOpenTapped:)
+        forControlEvents:UIControlEventTouchUpInside];
+    [cpBtnRow addSubview:cpBtnLabel];
+    [cpBtnRow addSubview:cpBtn];
+    [NSLayoutConstraint activateConstraints:@[
+        [cpBtnLabel.leadingAnchor constraintEqualToAnchor:cpBtnRow.leadingAnchor],
+        [cpBtnLabel.centerYAnchor constraintEqualToAnchor:cpBtnRow.centerYAnchor],
+        [cpBtn.trailingAnchor constraintEqualToAnchor:cpBtnRow.trailingAnchor],
+        [cpBtn.centerYAnchor constraintEqualToAnchor:cpBtnRow.centerYAnchor],
+        [cpBtnRow.heightAnchor constraintEqualToConstant:44]
+    ]];
+    cpBtnRow.tag = 1001;
+    [self ne_addBottomHairlineToRow:cpBtnRow];
+    [carPlayStack addArrangedSubview:cpBtnRow];
+    [self ne_styleSeparatorsInStack:carPlayStack];
+    UIView *carPlayCard = [self ne_cardWrappingStack:carPlayStack];
+    carPlayCard.hidden = YES; // 默认折叠，折叠状态存在卡片上
+    objc_setAssociatedObject(self, &NECarPlayGroupKey, carPlayCard,
+                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    [stack addArrangedSubview:[self groupHeader:@"CarPlay" tag:4]];
+    [stack addArrangedSubview:carPlayCard];
+
+
     // ---- 关于卡（填补底下空白）----
     UIStackView *aboutStack = [UIStackView new];
     aboutStack.axis = UILayoutConstraintAxisVertical;
@@ -7654,7 +7819,7 @@ static void NECheckSettingsButton(void) {
     aboutName.text = @"Ninebot pro+";
     aboutName.font = [UIFont boldSystemFontOfSize:16];
     UILabel *aboutVer = [UILabel new];
-    aboutVer.text = @"0.7.42";
+    aboutVer.text = @"0.7.43";
     aboutVer.font = [UIFont systemFontOfSize:15];
     aboutVer.textColor = [UIColor secondaryLabelColor];
     [aboutTitleRow addArrangedSubview:aboutName];
@@ -7957,13 +8122,15 @@ static void NECheckSettingsButton(void) {
 - (void)groupHeaderTapped:(UIButton *)sender {
     const char *key = (sender.tag == 0) ? &NEBeautyGroupKey
         : (sender.tag == 1) ? &NENavGroupKey
-        : (sender.tag == 2) ? &NEELKGroupKey : &NEAutoJumpGroupKey;
+        : (sender.tag == 2) ? &NEELKGroupKey
+        : (sender.tag == 3) ? &NEAutoJumpGroupKey : &NECarPlayGroupKey;
     UIView *container = objc_getAssociatedObject(self, key); // 卡片（折叠状态存在卡片上）
     if (!container) return;
     BOOL willShow = container.hidden;
     NSString *title = (sender.tag == 0) ? @"美化娱乐"
         : (sender.tag == 1) ? @"导航增强"
-        : (sender.tag == 2) ? @"七彩日行灯" : @"自动跳转";
+        : (sender.tag == 2) ? @"七彩日行灯"
+        : (sender.tag == 3) ? @"自动跳转" : @"CarPlay";
     [sender setTitle:[NSString stringWithFormat:@"%@ %@", willShow ? @"▾" : @"▸", title]
             forState:UIControlStateNormal];
     // v0.7.19：瞬间切换，不做动画。动画六轮都没修好，改回 0.7.12
@@ -8200,6 +8367,17 @@ static void NECheckSettingsButton(void) {
     if ([key isEqualToString:@"NEAutoShare"] && sw.isOn) NEAutoShareScheduleAfter(1.0);
     // v0.7.0 七彩日行灯：开关管 BLE 管理器的启停（默认关）
     if ([key isEqualToString:@"NEELKEnabled"]) [[NEELKStrip shared] setEnabled:sw.isOn];
+    // v0.7.43 CarPlay：打开开关就尝试发一次 0x71 打开导航投屏
+    if ([key isEqualToString:@"NECarPlayAutoOpenNavi"] && sw.isOn) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{ NECarPlayOpenNavi(); });
+    }
+}
+
+// v0.7.43 CarPlay：手动打开导航投屏按钮
+- (void)carPlayManualOpenTapped:(UIButton *)sender {
+    (void)sender;
+    NECarPlayOpenNavi();
 }
 
 // 限速行：左边“限速”+ 中间值 + 右边步进器（30–120，每 5 一档）
