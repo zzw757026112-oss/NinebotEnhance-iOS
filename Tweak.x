@@ -1,5 +1,8 @@
-// NinebotEnhance iOS v0.7.47 — 九号出行(cn.ninebot.segway) 投屏画面 HUD 叠加
+// NinebotEnhance iOS v0.7.48 — 九号出行(cn.ninebot.segway) 投屏画面 HUD 叠加
 //
+// v0.7.48：0.7.47 点手动按钮九号 App 闪退。最可能原因：completion 传了 nil，
+//   Service 的 Swift 实现不判空直接调 completion，调 nil block 崩。
+//   改成传一个真实的空回调（只记日志），参数不变（@(0x71) + [1]）。
 // v0.7.47：0.7.46 诊断确认 service_found，四个发送方法类型编码拿到：
 //   sendBleData:data:completion: = v40@0:8@16@24@?32（两个对象参数 + completion block）。
 //   BleCmdDump 证实 DynamicTool 类存在但 0 个类方法、0 个单例入口（不是单例，
@@ -4970,8 +4973,13 @@ static BOOL NECarPlaySend071(void) {
     uint8_t payload = 1; // [1] = 开导航投屏，[0] = 关
     NSData *data = [NSData dataWithBytes:&payload length:1];
     NSNumber *cmd = @(0x71);
+    // v0.7.48：completion 不能传 nil（Service 不判空直接调，调 nil block 会崩）。
+    // 用一个无参空回调（多余参数忽略，只记日志），绝不崩。
+    void (^completion)(void) = ^{
+        os_log(gLog, "[CARPLAY] 发 0x71：completion 回调到了");
+    };
     @try {
-        ((void (*)(id, SEL, id, id, id))objc_msgSend)(svc, sendSel, cmd, data, nil);
+        ((void (*)(id, SEL, id, id, id))objc_msgSend)(svc, sendSel, cmd, data, completion);
         os_log(gLog, "[CARPLAY] 发 0x71：已调 sendBleData:@(0x71) data:[1]（看仪表是否开导航）");
         return YES;
     } @catch (NSException *e) {
@@ -8024,7 +8032,7 @@ static void NECheckSettingsButton(void) {
     aboutName.text = @"Ninebot pro+";
     aboutName.font = [UIFont boldSystemFontOfSize:16];
     UILabel *aboutVer = [UILabel new];
-    aboutVer.text = @"0.7.47";
+    aboutVer.text = @"0.7.48";
     aboutVer.font = [UIFont systemFontOfSize:15];
     aboutVer.textColor = [UIColor secondaryLabelColor];
     [aboutTitleRow addArrangedSubview:aboutName];
