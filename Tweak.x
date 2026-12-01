@@ -1,5 +1,9 @@
-// NinebotEnhance iOS v0.7.44 — 九号出行(cn.ninebot.segway) 投屏画面 HUD 叠加
+// NinebotEnhance iOS v0.7.45 — 九号出行(cn.ninebot.segway) 投屏画面 HUD 叠加
 //
+// v0.7.45：DynamicTool 在 6.10.13 里拿不到（0.7.44 诊断 status=no_tool）。
+//   RE 基于 6.10.9，6.10.13 上类名可能变了。改成运行时全量找类：
+//   扫全部类名，含 dynamic/ble/bluetooth/tool/command/vehicle 的都记下来，
+//   再对含 Dynamic 的类 dump 方法（找发送方法与单例入口），写 NECarPlayClasses.json。
 // v0.7.44：CarPlay 诊断文件必写。0.7.43 的 NECarPlayProbe.json 只在 commandDict
 //   是字典时才写，车连着但 DynamicTool/指令表拿不到时就不生成，用户回传不了。
 //   改成不管找没找到都写一份，含 status/reason/方法/命令键，方便定位。
@@ -4816,6 +4820,75 @@ static id NECarPlayFindDynamicTool(void) {
     return nil;
 }
 
+// v0.7.45：运行时全量找类（DynamicTool 在 6.10.13 里拿不到时用）
+// 扫全部类名，含 dynamic/ble/bluetooth/tool/command/vehicle 的记下来；
+// 对含 Dynamic 的类再 dump 实例方法（找 send/write/command）与类方法（找单例入口）。
+// 写 Documents/NECarPlayClasses.json。
+static void NECarPlayDumpClasses(void) {
+    unsigned int count = 0;
+    Class *classes = objc_copyClassList(&count);
+    if (!classes) { os_log(gLog, "[CARPLAY] 类表拿不到"); return; }
+    NSMutableArray<NSString *> *hits = [NSMutableArray array];
+    NSMutableDictionary<NSString *, NSDictionary *> *details = [NSMutableDictionary dictionary];
+    NSArray<NSString *> *kws = @[@"dynamic", @"ble", @"bluetooth", @"tool", @"command", @"vehicle"];
+    for (unsigned int i = 0; i < count; i++) {
+        const char *cn = class_getName(classes[i]);
+        if (!cn) continue;
+        NSString *name = [NSString stringWithUTF8String:cn];
+        NSString *lower = name.lowercaseString;
+        BOOL hit = NO;
+        for (NSString *k in kws) if ([lower containsString:k]) { hit = YES; break; }
+        if (!hit) continue;
+        [hits addObject:name];
+        // 只对含 Dynamic 的类 dump 方法，控制体积
+        if (![lower containsString:@"dynamic"]) continue;
+        NSMutableArray<NSString *> *inst = [NSMutableArray array];
+        NSMutableArray<NSString *> *clsMethods = [NSMutableArray array];
+        unsigned int n = 0;
+        Method *ms = class_copyMethodList(classes[i], &n);
+        if (ms) {
+            for (unsigned int j = 0; j < n; j++) {
+                const char *s = sel_getName(method_getName(ms[j]));
+                if (!s) continue;
+                NSString *mn = [NSString stringWithUTF8String:s];
+                NSString *ml = mn.lowercaseString;
+                if ([ml containsString:@"send"] || [ml containsString:@"write"] ||
+                    [ml containsString:@"command"] || [ml containsString:@"receive"] ||
+                    [ml containsString:@"response"] || [ml containsString:@"frame"] ||
+                    [ml containsString:@"handle"]) [inst addObject:mn];
+            }
+            free(ms);
+        }
+        Method *cms = class_copyMethodList(object_getClass(classes[i]), &n);
+        if (cms) {
+            for (unsigned int j = 0; j < n; j++) {
+                const char *s = sel_getName(method_getName(cms[j]));
+                if (!s) continue;
+                [clsMethods addObject:[NSString stringWithUTF8String:s]];
+            }
+            free(cms);
+        }
+        details[name] = @{@"instanceSendLike": inst, @"classMethods": clsMethods};
+        os_log(gLog, "[CARPLAY] 类 %{public}s：实例发送类方法 %lu 个，类方法 %lu 个",
+               name.UTF8String, (unsigned long)inst.count, (unsigned long)clsMethods.count);
+    }
+    free(classes);
+    os_log(gLog, "[CARPLAY] 类表命中 %lu 个", (unsigned long)hits.count);
+    @try {
+        NSString *dir = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+        if (dir) {
+            NSDictionary *dump = @{@"classes": hits, @"details": details,
+                                   @"time": [NSDate date].description};
+            NSData *data = [NSJSONSerialization dataWithJSONObject:dump options:NSJSONWritingPrettyPrinted error:nil];
+            if (data) {
+                NSString *path = [dir stringByAppendingPathComponent:@"NECarPlayClasses.json"];
+                BOOL ok = [data writeToFile:path atomically:YES];
+                os_log(gLog, "[CARPLAY] 类表文件 %{public}s（%{public}s）", ok ? "已写" : "写失败", path.UTF8String);
+            }
+        }
+    } @catch (__unused NSException *e) {}
+}
+
 static void NECarPlayOpenNavi(void) {
     // 在主队列跑。先找 DynamicTool，再找发送方法与开导航的命令，全程 @try，绝不崩。
     // v0.7.44：诊断文件必写（不管找没找到），含状态与原因，方便回传确认。
@@ -4829,6 +4902,7 @@ static void NECarPlayOpenNavi(void) {
         status = @"no_tool";
         reason = @"DynamicTool 单例拿不到（类不存在或单例入口不对）";
         os_log(gLog, "[CARPLAY] %{public}s", reason.UTF8String);
+        NECarPlayDumpClasses(); // v0.7.45：拿不到就全量找类，看 6.10.13 里改名成什么了
     } else {
         // 1. 方法列表：找含 send / write / command 的选择器
         unsigned int n = 0;
@@ -7847,7 +7921,7 @@ static void NECheckSettingsButton(void) {
     aboutName.text = @"Ninebot pro+";
     aboutName.font = [UIFont boldSystemFontOfSize:16];
     UILabel *aboutVer = [UILabel new];
-    aboutVer.text = @"0.7.44";
+    aboutVer.text = @"0.7.45";
     aboutVer.font = [UIFont systemFontOfSize:15];
     aboutVer.textColor = [UIColor secondaryLabelColor];
     [aboutTitleRow addArrangedSubview:aboutName];
