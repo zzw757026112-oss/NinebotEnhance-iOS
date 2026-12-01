@@ -1,5 +1,13 @@
-// NinebotEnhance iOS v0.7.53 — 九号出行(cn.ninebot.segway) 投屏画面 HUD 叠加
+// NinebotEnhance iOS v0.7.55 — 九号出行(cn.ninebot.segway) 投屏画面 HUD 叠加
 //
+// v0.7.55：用户 2026-12-01 19:36 决定删 CarPlay 卡片与自动跳转——
+//   CarPlay 的 0x71 自动开导航投屏不通（三条路全停：①不做、②不靠谱、③停），
+//   自动跳转的双 App 流程已被 CarWithin-2 自带 0x71 取代（已实车验证）。
+//   删：CarPlay 全部代码（Service/CB 拦截、探针、NECarPlayOpenNavi、
+//   设置卡片、开关与手动按钮）+ 自动跳转全部代码（NoteFrame 会话检测、
+//   openURL carwithin://、exit(0) 清后台、设置卡片与开关）。
+//   0.7.54 的钥匙串探针（未推送、未构建）一并拿掉，不进仓库。
+//   NoteFrame 保留帧计数/日志与天气刷新；HUD 与其他功能不受影响。
 // v0.7.51：0.7.50 的 NECarPlayHook.json 没生成。两个可能：
 //   (a) Hook 没装上——%ctor 时 NBDynamicModuleService 类还没加载，
 //       用户又没点过插件的手动按钮（那个是补装入口），所以拦截从没生效；
@@ -784,7 +792,6 @@
 #import <substrate.h>
 #import <PhotosUI/PhotosUI.h>
 #import <dlfcn.h>
-#import <stdlib.h> // v0.7.36 自动跳转：exit(0) 清后台用
 // 翻页时钟不依赖任何图片资源（卡片和数字全是运行时画的）。
 // RiderImage.h / RiderMotion.h（v0.2.0 像素骑行小人）已不用，留在仓库里。
 
@@ -800,10 +807,6 @@ static NSLock  *gLock     = nil;   // 叠加层缓存 + 帧计数
 static NSLock  *gDataLock = nil;   // 天气 / 来电 / 联网 / 音量状态
 static int      gFrames   = 0;
 static int      gDumped   = 0;
-// v0.7.36 自动跳转：投屏帧流的会话沿检测 + 跳转/清后台定时器
-static CFAbsoluteTime gJumpLastFrameAt = 0; // 上一帧到达时间（0 = 还没来过帧）
-static BOOL gJumpFiredThisSession = NO;     // 本次投屏会话已触发过跳转
-static UIBackgroundTaskIdentifier gJumpBgTask = 0; // 0 == UIBackgroundTaskInvalid（它是 extern 常量，不能当静态初始化器）
 // 定时器必须有强引用留着（局部变量出作用域就释放，定时器会停）
 static dispatch_source_t gVolumeTimer = nil;
 static dispatch_source_t gButtonTimer = nil;
@@ -4727,672 +4730,14 @@ static void MaybeDump(CGImageRef img, int idx) {
     os_log(gLog, "[CAST] 已导出 %{public}s", path.UTF8String);
 }
 
-// ---------------- v0.7.36：自动跳转（v0.7.42 只剩 CarWithin） ----------------
-// 检测复用已有的投屏帧钩子（NBPixelBufferConverter 的 NoteFrame）：帧在流 =
-// 九号正在投屏导航。NoteFrame 每帧都跑，这里只认“会话沿”——上一帧超过 10 秒
-// 没来，本帧算新会话开始；每个会话只触发一次跳转。
-// 时序：会话开始 → 3 秒后跳到 CarWithin → 再 3 秒后 exit(0) 清九号后台。
-// CarWithin 走 openURL carwithin://。
-// 跳之前先 beginBackgroundTask 拿后台任务，跳过去后 App 退后台也能靠它
-// 活着等到自杀那 3 秒；否则跳过去就被挂起、杀不掉。
-// 清后台是必须的一步：仪表一次只能显示一个源，九号投屏不退出 CarWithin 上不去。
-// 跳失败（CarWithin 未装）时不杀 App，免得两边都没了。
-// v0.7.42：跳转 NinebotDash 已删（DashX 开机自动连，跳转多余）——私有 API
-// 跳转函数（NEOpenDashViaLSWorkspace / NEOpenDashViaSBS）一并拿掉。
-
-static BOOL NEAutoJumpCarWithinEnabled(void) {
-    id v = [[NSUserDefaults standardUserDefaults] objectForKey:@"NEAutoJumpCarWithin"];
-    return v ? [v boolValue] : NO; // 默认关
-}
-
-static void NEAutoJumpFire(void) {
-    // 在主队列跑。先复核开关与投屏仍在推（3 秒内开关被关、或投屏已停，就不跳）。
-    if (!NEAutoJumpCarWithinEnabled()) return;
-    CFAbsoluteTime lastFrame;
-    [gLock lock];
-    lastFrame = gJumpLastFrameAt;
-    [gLock unlock];
-    if (CFAbsoluteTimeGetCurrent() - lastFrame > 2.0) return;
-    // 跳之前先拿后台任务：跳过去后 App 退后台，靠它保住后面 3 秒。
-    if (gJumpBgTask == UIBackgroundTaskInvalid) {
-        gJumpBgTask = [[UIApplication sharedApplication]
-            beginBackgroundTaskWithExpirationHandler:^{
-                // 后台时间快用完还没杀掉：直接自杀，别留着占后台。
-                [[UIApplication sharedApplication] endBackgroundTask:gJumpBgTask];
-                gJumpBgTask = UIBackgroundTaskInvalid;
-                exit(0);
-            }];
-    }
-    NSURL *url = [NSURL URLWithString:@"carwithin://"];
-    [[UIApplication sharedApplication] openURL:url
-                                       options:@{}
-                             completionHandler:^(BOOL success) {
-        if (!success) {
-            os_log(gLog, "[JUMP] 跳 CarWithin 失败（未安装？），不清除后台");
-            if (gJumpBgTask != UIBackgroundTaskInvalid) {
-                [[UIApplication sharedApplication] endBackgroundTask:gJumpBgTask];
-                gJumpBgTask = UIBackgroundTaskInvalid;
-            }
-            return;
-        }
-        os_log(gLog, "[JUMP] 已跳 CarWithin，3 秒后清九号后台");
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)),
-                       dispatch_get_main_queue(), ^{
-            os_log(gLog, "[JUMP] 清九号后台（exit(0)）");
-            exit(0);
-        });
-    }];
-}
-
-static void NEAutoJumpNoteFrame(void) {
-    // 在 NoteFrame 里调（每帧都来，帧线程）。开关关着直接返回；会话沿判断后切主队列排跳转。
-    if (!NEAutoJumpCarWithinEnabled()) return;
-    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
-    BOOL shouldSchedule = NO;
-    [gLock lock];
-    BOOL gap = (gJumpLastFrameAt == 0) || (now - gJumpLastFrameAt > 10.0);
-    gJumpLastFrameAt = now;
-    if (gap) gJumpFiredThisSession = NO; // 上一会话已结束（或首次），允许新会话触发
-    if (gap && !gJumpFiredThisSession) {
-        gJumpFiredThisSession = YES;
-        shouldSchedule = YES;
-    }
-    [gLock unlock];
-    if (!shouldSchedule) return;
-    os_log(gLog, "[JUMP] 投屏导航开始，3 秒后跳到 CarWithin");
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{
-        NEAutoJumpFire();
-    });
-}
-
 static void NoteFrame(size_t w, size_t h) {
     gFrames++;
-    NEAutoJumpNoteFrame(); // v0.7.36 自动跳转：会话沿检测（开关关着时里面直接返回）
     if (gFrames == 1 || gFrames % 100 == 0) {
         os_log(gLog, "[CAST] frame #%d size=%zux%zu（投屏正在推流，HUD 已叠加）",
                gFrames, w, h);
     }
     // 天气过期了就触发一次后台刷新（不阻塞）
     RefreshWeatherIfNeeded();
-}
-
-// ---------------- v0.7.43：CarPlay 卡片（自动/手动打开导航投屏） ----------------
-// 目标：插件里加“CarPlay”卡片，开关开着时自动发 0x71 打开导航投屏、仪表显示 CarPlay 画面，
-// 再加个手动按钮，点一下就发一次。0x71 发到目标 0x23，payload [1] 开 / [0] 关，
-// 与 DashX / CarWithin-2 同款（已在 M395C 上实车验证）。
-// 原理：插件在九号 App 进程内，九号 App 已连车蓝牙、有共享密钥。打开导航投屏要走
-// 九号 App 自己的蓝牙栈（NBDynamicModule.DynamicTool，手里有每款车的指令表 commandDict）。
-// 但 iOS 侧的 sendCommand 等价方法尚未在 RE 里确认（research.md §5，open unknown），
-// 所以本版先做运行时发现 + 诊断：
-//  1. 拿 DynamicTool 单例（NEProbe 同款入口）；
-//  2. 把它的方法里含 send / write / command 的选择器 + commandDict 的键打到日志和文件；
-//  3. 若找到像 sendCommand 的方法且类型编码匹配，就尝试发一次开导航的命令（全程 @try 保护）。
-// 日志：os_log 前缀 [CARPLAY]；诊断文件 Documents/NECarPlayProbe.json。
-// 用户点手动按钮（或开开关）后把日志/文件发回来，确认发送方法后下一版接实发。
-
-static BOOL NECarPlayAutoOpenEnabled(void) {
-    id v = [[NSUserDefaults standardUserDefaults] objectForKey:@"NECarPlayAutoOpenNavi"];
-    return v ? [v boolValue] : NO; // 默认关
-}
-
-static id NECarPlayFindDynamicTool(void) {
-    Class cls = objc_getClass("_TtC15NBDynamicModule11DynamicTool");
-    if (!cls) { os_log(gLog, "[CARPLAY] DynamicTool 类不存在"); return nil; }
-    static NSArray<NSString *> *sels = nil;
-    static dispatch_once_t once = 0;
-    dispatch_once(&once, ^{
-        sels = @[@"shared", @"sharedInstance", @"defaultManager", @"standard", @"instance",
-                 @"manager", @"current", @"default", @"sharedManager", @"singleton"];
-    });
-    for (NSString *name in sels) {
-        SEL s = NSSelectorFromString(name);
-        if (![cls respondsToSelector:s]) continue;
-        @try {
-            id o = ((id (*)(id, SEL))objc_msgSend)(cls, s);
-            if (o) { os_log(gLog, "[CARPLAY] DynamicTool 单例：%{public}s", name.UTF8String); return o; }
-        } @catch (__unused NSException *e) {}
-    }
-    os_log(gLog, "[CARPLAY] DynamicTool 单例拿不到（车可能没连上）");
-    return nil;
-}
-
-// v0.7.45：运行时全量找类（DynamicTool 在 6.10.13 里拿不到时用）
-// 扫全部类名，含 dynamic/ble/bluetooth/tool/command/vehicle 的记下来；
-// 对含 Dynamic 的类再 dump 实例方法（找 send/write/command）与类方法（找单例入口）。
-// 写 Documents/NECarPlayClasses.json。
-static void NECarPlayDumpClasses(void) {
-    unsigned int count = 0;
-    Class *classes = objc_copyClassList(&count);
-    if (!classes) { os_log(gLog, "[CARPLAY] 类表拿不到"); return; }
-    NSMutableArray<NSString *> *hits = [NSMutableArray array];
-    NSMutableDictionary<NSString *, NSDictionary *> *details = [NSMutableDictionary dictionary];
-    NSArray<NSString *> *kws = @[@"dynamic", @"ble", @"bluetooth", @"tool", @"command", @"vehicle"];
-    for (unsigned int i = 0; i < count; i++) {
-        const char *cn = class_getName(classes[i]);
-        if (!cn) continue;
-        NSString *name = [NSString stringWithUTF8String:cn];
-        NSString *lower = name.lowercaseString;
-        BOOL hit = NO;
-        for (NSString *k in kws) if ([lower containsString:k]) { hit = YES; break; }
-        if (!hit) continue;
-        [hits addObject:name];
-        // 只对含 Dynamic 的类 dump 方法，控制体积
-        if (![lower containsString:@"dynamic"]) continue;
-        NSMutableArray<NSString *> *inst = [NSMutableArray array];
-        NSMutableArray<NSString *> *clsMethods = [NSMutableArray array];
-        unsigned int n = 0;
-        Method *ms = class_copyMethodList(classes[i], &n);
-        if (ms) {
-            for (unsigned int j = 0; j < n; j++) {
-                const char *s = sel_getName(method_getName(ms[j]));
-                if (!s) continue;
-                NSString *mn = [NSString stringWithUTF8String:s];
-                NSString *ml = mn.lowercaseString;
-                if ([ml containsString:@"send"] || [ml containsString:@"write"] ||
-                    [ml containsString:@"command"] || [ml containsString:@"receive"] ||
-                    [ml containsString:@"response"] || [ml containsString:@"frame"] ||
-                    [ml containsString:@"handle"]) [inst addObject:mn];
-            }
-            free(ms);
-        }
-        Method *cms = class_copyMethodList(object_getClass(classes[i]), &n);
-        if (cms) {
-            for (unsigned int j = 0; j < n; j++) {
-                const char *s = sel_getName(method_getName(cms[j]));
-                if (!s) continue;
-                [clsMethods addObject:[NSString stringWithUTF8String:s]];
-            }
-            free(cms);
-        }
-        details[name] = @{@"instanceSendLike": inst, @"classMethods": clsMethods};
-        os_log(gLog, "[CARPLAY] 类 %{public}s：实例发送类方法 %lu 个，类方法 %lu 个",
-               name.UTF8String, (unsigned long)inst.count, (unsigned long)clsMethods.count);
-    }
-    free(classes);
-    os_log(gLog, "[CARPLAY] 类表命中 %lu 个", (unsigned long)hits.count);
-    @try {
-        NSString *dir = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
-        if (dir) {
-            NSDictionary *dump = @{@"classes": hits, @"details": details,
-                                   @"time": [NSDate date].description};
-            NSData *data = [NSJSONSerialization dataWithJSONObject:dump options:NSJSONWritingPrettyPrinted error:nil];
-            if (data) {
-                NSString *path = [dir stringByAppendingPathComponent:@"NECarPlayClasses.json"];
-                BOOL ok = [data writeToFile:path atomically:YES];
-                os_log(gLog, "[CARPLAY] 类表文件 %{public}s（%{public}s）", ok ? "已写" : "写失败", path.UTF8String);
-            }
-        }
-    } @catch (__unused NSException *e) {}
-}
-
-// v0.7.46：走 NBDynamicModuleService（6.10.13 的 BLE 发送入口）
-// 拿单例 shared，dump 四个发送方法的类型编码，写进 probe 字典，返回是否拿到单例。
-static BOOL NECarPlayProbeService(NSMutableDictionary *dump) {
-    Class svcCls = NSClassFromString(@"NBDynamicModule.NBDynamicModuleService");
-    if (!svcCls) {
-        os_log(gLog, "[CARPLAY] NBDynamicModuleService 类不存在");
-        dump[@"serviceClass"] = @"missing";
-        return NO;
-    }
-    dump[@"serviceClass"] = @"found";
-    id svc = nil;
-    SEL sharedSel = NSSelectorFromString(@"shared");
-    if ([svcCls respondsToSelector:sharedSel]) {
-        @try { svc = ((id (*)(id, SEL))objc_msgSend)(svcCls, sharedSel); } @catch (__unused NSException *e) {}
-    }
-    if (!svc) {
-        os_log(gLog, "[CARPLAY] NBDynamicModuleService 单例拿不到");
-        dump[@"serviceSingleton"] = @"missing";
-        return NO;
-    }
-    dump[@"serviceSingleton"] = @"found";
-    os_log(gLog, "[CARPLAY] NBDynamicModuleService 单例拿到：%{public}s", [[svc description] UTF8String]);
-    // dump 四个发送方法的类型编码
-    NSMutableDictionary<NSString *, NSString *> *encs = [NSMutableDictionary dictionary];
-    NSArray<NSString *> *names = @[@"sendBleData:data:completion:",
-                                   @"sendBleDataHex:hex:completion:",
-                                   @"sendBleCommandResponse:data:completion:",
-                                   @"sendBleModuleCommandResponse:data:module:index:completion:"];
-    for (NSString *nm in names) {
-        Method m = class_getInstanceMethod(svcCls, NSSelectorFromString(nm));
-        if (m) {
-            const char *enc = method_getTypeEncoding(m);
-            NSString *encStr = enc ? [NSString stringWithUTF8String:enc] : @"?";
-            encs[nm] = encStr;
-            os_log(gLog, "[CARPLAY]   %{public}s 类型 %{public}s", nm.UTF8String, encStr.UTF8String);
-        } else {
-            encs[nm] = @"missing";
-            os_log(gLog, "[CARPLAY]   %{public}s 不存在", nm.UTF8String);
-        }
-    }
-    dump[@"serviceSendEncodings"] = encs;
-    return YES;
-}
-
-// v0.7.47：实发 0x71（开导航投屏）
-// 经 NBDynamicModuleService.shared 调 sendBleData:data:completion:，
-// arg1=@(0x71)，arg2=[1]（开），completion 传 nil（先看仪表是否开导航）。
-// 全程 @try，绝不崩。返回是否调了发送方法。
-static BOOL NECarPlaySend071(void) {
-    Class svcCls = NSClassFromString(@"NBDynamicModule.NBDynamicModuleService");
-    if (!svcCls) { os_log(gLog, "[CARPLAY] 发 0x71：Service 类不存在"); return NO; }
-    id svc = nil;
-    SEL sharedSel = NSSelectorFromString(@"shared");
-    if ([svcCls respondsToSelector:sharedSel]) {
-        @try { svc = ((id (*)(id, SEL))objc_msgSend)(svcCls, sharedSel); } @catch (__unused NSException *e) {}
-    }
-    if (!svc) { os_log(gLog, "[CARPLAY] 发 0x71：Service 单例拿不到"); return NO; }
-    SEL sendSel = NSSelectorFromString(@"sendBleData:data:completion:");
-    if (![svc respondsToSelector:sendSel]) {
-        os_log(gLog, "[CARPLAY] 发 0x71：sendBleData:data:completion: 不存在");
-        return NO;
-    }
-    uint8_t payload = 1; // [1] = 开导航投屏，[0] = 关
-    NSData *data = [NSData dataWithBytes:&payload length:1];
-    NSNumber *cmd = @(0x71);
-    // v0.7.48：completion 不能传 nil（Service 不判空直接调，调 nil block 会崩）。
-    // 用一个无参空回调（多余参数忽略，只记日志），绝不崩。
-    void (^completion)(void) = ^{
-        os_log(gLog, "[CARPLAY] 发 0x71：completion 回调到了");
-    };
-    @try {
-        ((void (*)(id, SEL, id, id, id))objc_msgSend)(svc, sendSel, cmd, data, completion);
-        os_log(gLog, "[CARPLAY] 发 0x71：已调 sendBleData:@(0x71) data:[1]（看仪表是否开导航）");
-        return YES;
-    } @catch (NSException *e) {
-        os_log(gLog, "[CARPLAY] 发 0x71：调用抛异常 %{public}s", e.reason.UTF8String);
-        return NO;
-    }
-}
-
-// v0.7.49：深挖 Service 与导航命令助手，确认正确的发命令姿势
-// dump Service 全部实例方法、ivar 名、NaviBleCommandHeper 的方法，写进 dump 字典。
-static void NECarPlayDeepProbe(NSMutableDictionary *dump) {
-    Class svcCls = NSClassFromString(@"NBDynamicModule.NBDynamicModuleService");
-    if (!svcCls) { dump[@"deepService"] = @"missing"; return; }
-    id svc = nil;
-    SEL sharedSel = NSSelectorFromString(@"shared");
-    if ([svcCls respondsToSelector:sharedSel]) {
-        @try { svc = ((id (*)(id, SEL))objc_msgSend)(svcCls, sharedSel); } @catch (__unused NSException *e) {}
-    }
-    if (!svc) { dump[@"deepService"] = @"no_singleton"; return; }
-    // 全部实例方法
-    NSMutableArray<NSString *> *allMethods = [NSMutableArray array];
-    unsigned int n = 0;
-    Method *ms = class_copyMethodList(svcCls, &n);
-    if (ms) {
-        for (unsigned int i = 0; i < n; i++) {
-            const char *s = sel_getName(method_getName(ms[i]));
-            if (s) [allMethods addObject:[NSString stringWithUTF8String:s]];
-        }
-        free(ms);
-    }
-    dump[@"serviceAllMethods"] = allMethods;
-    os_log(gLog, "[CARPLAY] Service 全部方法 %lu 个", (unsigned long)allMethods.count);
-    // ivar 名（找命令表）
-    NSMutableArray<NSString *> *ivars = [NSMutableArray array];
-    NSMutableDictionary<NSString *, NSString *> *ivarTypes = [NSMutableDictionary dictionary];
-    unsigned int ivn = 0;
-    Ivar *ivs = class_copyIvarList(svcCls, &ivn);
-    for (unsigned int i = 0; ivs && i < ivn; i++) {
-        NSString *nm = [NSString stringWithUTF8String:ivar_getName(ivs[i])] ?: @"";
-        const char *t = ivar_getTypeEncoding(ivs[i]);
-        [ivars addObject:nm];
-        ivarTypes[nm] = t ? [NSString stringWithUTF8String:t] : @"?";
-    }
-    if (ivs) free(ivs);
-    dump[@"serviceIvars"] = ivars;
-    dump[@"serviceIvarTypes"] = ivarTypes;
-    os_log(gLog, "[CARPLAY] Service ivar %lu 个", (unsigned long)ivars.count);
-    // 命令表：如果某个 ivar 是字典，读它的键
-    for (NSString *nm in ivars) {
-        NSString *lower = nm.lowercaseString;
-        if (![lower containsString:@"command"] && ![lower containsString:@"dict"] &&
-            ![lower containsString:@"map"] && ![lower containsString:@"table"]) continue;
-        Ivar iv = class_getInstanceVariable(svcCls, nm.UTF8String);
-        if (!iv) continue;
-        const char *t = ivar_getTypeEncoding(iv);
-        if (!t || t[0] != '@') continue;
-        @try {
-            id v = object_getIvar(svc, iv);
-            if ([v isKindOfClass:[NSDictionary class]]) {
-                NSArray *keys = [(NSDictionary *)v allKeys];
-                dump[[NSString stringWithFormat:@"cmdDict_%@", nm]] = keys;
-                os_log(gLog, "[CARPLAY] 命令表 %{public}s 共 %lu 个键", nm.UTF8String, (unsigned long)keys.count);
-                for (id k in keys) {
-                    NSString *ks = [k description];
-                    NSString *kl = ks.lowercaseString;
-                    if ([kl containsString:@"navi"] || [kl containsString:@"cast"] ||
-                        [kl containsString:@"projection"] || [kl containsString:@"screen"] ||
-                        [kl containsString:@"open"] || [kl containsString:@"71"] ||
-                        [kl containsString:@"113"]) {
-                        os_log(gLog, "[CARPLAY]   ⭐ 可能的开导航命令键：%{public}s", ks.UTF8String);
-                    }
-                }
-            }
-        } @catch (__unused NSException *e) {}
-    }
-    // 导航 BLE 命令助手
-    Class naviCls = NSClassFromString(@"Vehicle.NaviBleCommandHeper");
-    if (naviCls) {
-        NSMutableArray<NSString *> *naviMethods = [NSMutableArray array];
-        NSMutableArray<NSString *> *naviClassMethods = [NSMutableArray array];
-        unsigned int nn = 0;
-        Method *nms = class_copyMethodList(naviCls, &nn);
-        if (nms) {
-            for (unsigned int i = 0; i < nn; i++) {
-                const char *s = sel_getName(method_getName(nms[i]));
-                if (s) [naviMethods addObject:[NSString stringWithUTF8String:s]];
-            }
-            free(nms);
-        }
-        Method *cnms = class_copyMethodList(object_getClass(naviCls), &nn);
-        if (cnms) {
-            for (unsigned int i = 0; i < nn; i++) {
-                const char *s = sel_getName(method_getName(cnms[i]));
-                if (s) [naviClassMethods addObject:[NSString stringWithUTF8String:s]];
-            }
-            free(cnms);
-        }
-        dump[@"naviHelperMethods"] = naviMethods;
-        dump[@"naviHelperClassMethods"] = naviClassMethods;
-        os_log(gLog, "[CARPLAY] NaviBleCommandHeper 实例方法 %lu 个，类方法 %lu 个",
-               (unsigned long)naviMethods.count, (unsigned long)naviClassMethods.count);
-    } else {
-        dump[@"naviHelper"] = @"missing";
-    }
-}
-
-// v0.7.50：拦截 Service 的发送方法，记下 App 自己发 0x71 用的真实参数
-// 用 MSHookMessageEx hook sendBleData / sendBleDataHex，
-// 只记参数（arg1 的类名与描述、arg2 的类名与描述/hex），然后调原方法，绝不改行为。
-// v0.7.53：0.7.52 定性：拦截装上了（"4 methods hooked"），用户点过投屏，
-//   但 calls 为空——九号开导航没走 Service 四个发送方法的 ObjC 层。
-//   原因可能是 Swift 内部调用绕过 ObjC 钩子，也可能根本没走这条路。
-//   本版换更底层拦截：hook CoreBluetooth 的 CBPeripheral
-//   writeValue:forCharacteristic:type:（ObjC 类，Swift 调它必走 objc_msgSend，
-//   钩子一定能拦到）。记特征 UUID、数据长度、前 64 字节 hex，
-//   确认点投屏到底有没有 BLE 写出、写到哪个特征。注意：这里看到的是
-//   V2Crypto 加密后的密文，不能直接重放，但能确认发送路径和特征。
-//   用户 16:40 确认：装 0.7.52 后至少等了 15 秒才点投屏，测试有效，
-//   空 calls 是实锤，不是时机问题。
-// v0.7.52：ne-diag.txt 里没有 [CARPLAY] 日志（那文件只是界面快照，我问错文件了）。
-//   本版把拦截状态也写进文件，不再只靠 os_log：NECarPlayHook.json 改成对象
-//   {"installed": true/false, "installTime": "...", "installNote": "...", "calls": [...]}
-//   装上/装不上都写文件；拦截到调用就往 calls 里追加。装上后点投屏，发回这个文件
-//   就能定性：installed=false 是没装上；installed=true 但 calls 为空，
-//   是九号没走这四个方法（Swift 内部调用可能绕过 ObjC 钩子），得换更底层拦截。
-static void (*origSendBleData)(id, SEL, id, id, id) = NULL;
-static void (*origSendBleDataHex)(id, SEL, id, id, id) = NULL;
-static void (*origSendBleCmdResp)(id, SEL, id, id, id) = NULL;
-static void (*origSendBleModCmdResp)(id, SEL, id, id, id, id, id) = NULL;
-
-static void NECarPlayHookWriteStatus(BOOL installed, NSString *note) {
-    @try {
-        NSString *dir = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
-        if (!dir) return;
-        NSString *path = [dir stringByAppendingPathComponent:@"NECarPlayHook.json"];
-        NSMutableDictionary *obj = [NSMutableDictionary dictionary];
-        NSData *old = [NSData dataWithContentsOfFile:path];
-        if (old) {
-            id j = [NSJSONSerialization JSONObjectWithData:old options:0 error:nil];
-            if ([j isKindOfClass:[NSDictionary class]]) [obj addEntriesFromDictionary:j];
-        }
-        obj[@"installed"] = @(installed);
-        obj[@"installTime"] = [NSDate date].description;
-        obj[@"installNote"] = note ?: @"";
-        if (!obj[@"calls"]) obj[@"calls"] = [NSMutableArray array];
-        NSData *data = [NSJSONSerialization dataWithJSONObject:obj options:NSJSONWritingPrettyPrinted error:nil];
-        if (data) [data writeToFile:path atomically:YES];
-    } @catch (__unused NSException *e) {}
-}
-
-static void NECarPlayHookLog(NSString *method, id arg1, id arg2) {
-    NSString *a1cls = arg1 ? NSStringFromClass([arg1 class]) : @"nil";
-    NSString *a1desc = @"";
-    NSString *a2cls = arg2 ? NSStringFromClass([arg2 class]) : @"nil";
-    NSString *a2desc = @"";
-    @try { a1desc = [arg1 description] ?: @""; } @catch (__unused NSException *e) {}
-    @try {
-        if ([arg2 isKindOfClass:[NSData class]]) {
-            const uint8_t *b = (const uint8_t *)[(NSData *)arg2 bytes];
-            NSUInteger len = [(NSData *)arg2 length];
-            NSMutableString *hex = [NSMutableString string];
-            for (NSUInteger i = 0; i < len && i < 64; i++) [hex appendFormat:@"%02x", b[i]];
-            a2desc = hex;
-        } else {
-            a2desc = [arg2 description] ?: @"";
-        }
-    } @catch (__unused NSException *e) {}
-    // 只记含 0x71 / 113 / navi / cast / 投屏 相关的，或全部记（量小，全记）
-    os_log(gLog, "[CARPLAY] HOOK %{public}s arg1(%{public}s)=%{public}s arg2(%{public}s)=%{public}s",
-           method.UTF8String, a1cls.UTF8String, a1desc.UTF8String, a2cls.UTF8String, a2desc.UTF8String);
-    @try {
-        NSString *dir = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
-        if (!dir) return;
-        NSString *path = [dir stringByAppendingPathComponent:@"NECarPlayHook.json"];
-        NSMutableDictionary *obj = [NSMutableDictionary dictionary];
-        NSData *old = [NSData dataWithContentsOfFile:path];
-        if (old) {
-            id j = [NSJSONSerialization JSONObjectWithData:old options:0 error:nil];
-            if ([j isKindOfClass:[NSDictionary class]]) [obj addEntriesFromDictionary:j];
-        }
-        NSMutableArray *arr = [obj[@"calls"] isKindOfClass:[NSArray class]]
-            ? [NSMutableArray arrayWithArray:obj[@"calls"]] : [NSMutableArray array];
-        [arr addObject:@{@"method": method, @"arg1Class": a1cls, @"arg1": a1desc,
-                          @"arg2Class": a2cls, @"arg2": a2desc,
-                          @"time": [NSDate date].description}];
-        // 只留近 50 条
-        if (arr.count > 50) [arr removeObjectsInRange:NSMakeRange(0, arr.count - 50)];
-        obj[@"calls"] = arr;
-        if (!obj[@"installed"]) { obj[@"installed"] = @(YES); obj[@"installNote"] = @"hook fired"; }
-        NSData *data = [NSJSONSerialization dataWithJSONObject:obj options:NSJSONWritingPrettyPrinted error:nil];
-        if (data) [data writeToFile:path atomically:YES];
-    } @catch (__unused NSException *e) {}
-}
-
-static void hookSendBleData(id self, SEL _cmd, id arg1, id arg2, id completion) {
-    NECarPlayHookLog(@"sendBleData:data:completion:", arg1, arg2);
-    if (origSendBleData) origSendBleData(self, _cmd, arg1, arg2, completion);
-}
-static void hookSendBleDataHex(id self, SEL _cmd, id arg1, id arg2, id completion) {
-    NECarPlayHookLog(@"sendBleDataHex:hex:completion:", arg1, arg2);
-    if (origSendBleDataHex) origSendBleDataHex(self, _cmd, arg1, arg2, completion);
-}
-static void hookSendBleCmdResp(id self, SEL _cmd, id arg1, id arg2, id completion) {
-    NECarPlayHookLog(@"sendBleCommandResponse:data:completion:", arg1, arg2);
-    if (origSendBleCmdResp) origSendBleCmdResp(self, _cmd, arg1, arg2, completion);
-}
-static void hookSendBleModCmdResp(id self, SEL _cmd, id arg1, id arg2, id arg3, id arg4, id completion) {
-    // 四个对象参数：把 module 和 index 也记下来
-    NSString *m = @"";
-    NSString *ix = @"";
-    @try { m = [arg3 description] ?: @""; } @catch (__unused NSException *e) {}
-    @try { ix = [arg4 description] ?: @""; } @catch (__unused NSException *e) {}
-    NECarPlayHookLog(@"sendBleModuleCommandResponse:data:module:index:completion:", arg1, arg2);
-    os_log(gLog, "[CARPLAY] HOOK module=%{public}s index=%{public}s", m.UTF8String, ix.UTF8String);
-    if (origSendBleModCmdResp) origSendBleModCmdResp(self, _cmd, arg1, arg2, arg3, arg4, completion);
-}
-
-// v0.7.53：底层 BLE 写拦截。CBPeripheral 是 ObjC 类，Swift 调 writeValue 必走
-//   objc_msgSend，钩子一定能拦到。记特征 UUID、数据长度、前 64 字节 hex。
-static void (*origCBWriteValue)(id, SEL, id, id, long long) = NULL;
-static void hookCBWriteValue(id self, SEL _cmd, id data, id characteristic, long long type) {
-    NSString *uuid = @"";
-    @try { uuid = [[characteristic valueForKey:@"UUID"] description] ?: @""; } @catch (__unused NSException *e) {}
-    NSString *hex = @"";
-    @try {
-        if ([data isKindOfClass:[NSData class]]) {
-            const uint8_t *b = (const uint8_t *)[(NSData *)data bytes];
-            NSUInteger len = [(NSData *)data length];
-            NSMutableString *h = [NSMutableString string];
-            for (NSUInteger i = 0; i < len && i < 64; i++) [h appendFormat:@"%02x", b[i]];
-            hex = [NSString stringWithFormat:@"len=%lu hex=%@", (unsigned long)len, h];
-        }
-    } @catch (__unused NSException *e) {}
-    NECarPlayHookLog(@"CBPeripheral.writeValue:forCharacteristic:type:", uuid, hex);
-    if (origCBWriteValue) origCBWriteValue(self, _cmd, data, characteristic, type);
-}
-
-static void NECarPlayInstallHooks(void) {
-    static BOOL installed = NO;
-    if (installed) return;
-    Class svcCls = NSClassFromString(@"NBDynamicModule.NBDynamicModuleService");
-    if (!svcCls) {
-        os_log(gLog, "[CARPLAY] Hook：Service 类还没加载，稍后再装");
-        NECarPlayHookWriteStatus(NO, @"Service class not loaded yet");
-        return;
-    }
-    @try {
-        MSHookMessageEx(svcCls, NSSelectorFromString(@"sendBleData:data:completion:"),
-                        (IMP)hookSendBleData, (IMP *)&origSendBleData);
-        MSHookMessageEx(svcCls, NSSelectorFromString(@"sendBleDataHex:hex:completion:"),
-                        (IMP)hookSendBleDataHex, (IMP *)&origSendBleDataHex);
-        MSHookMessageEx(svcCls, NSSelectorFromString(@"sendBleCommandResponse:data:completion:"),
-                        (IMP)hookSendBleCmdResp, (IMP *)&origSendBleCmdResp);
-        MSHookMessageEx(svcCls, NSSelectorFromString(@"sendBleModuleCommandResponse:data:module:index:completion:"),
-                        (IMP)hookSendBleModCmdResp, (IMP *)&origSendBleModCmdResp);
-        // v0.7.53：底层 BLE 写拦截（CBPeripheral 是 ObjC 类，Swift 必走 objc_msgSend）
-        Class cbCls = NSClassFromString(@"CBPeripheral");
-        if (cbCls) {
-            MSHookMessageEx(cbCls, NSSelectorFromString(@"writeValue:forCharacteristic:type:"),
-                            (IMP)hookCBWriteValue, (IMP *)&origCBWriteValue);
-        }
-        installed = YES;
-        os_log(gLog, "[CARPLAY] Hook 已装：四个发送方法 + CBPeripheral.writeValue（手动点投屏时记参数）");
-        NECarPlayHookWriteStatus(YES, @"4 methods + CBPeripheral.writeValue hooked");
-    } @catch (__unused NSException *e) {
-        os_log(gLog, "[CARPLAY] Hook 安装失败");
-        NECarPlayHookWriteStatus(NO, @"MSHookMessageEx exception");
-    }
-}
-
-// v0.7.51：%ctor 时类可能还没加载，5 秒、15 秒后各重试装一次
-static void NECarPlayInstallHooksRetry(void) {
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        NECarPlayInstallHooks();
-    });
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        NECarPlayInstallHooks();
-    });
-}
-
-static void NECarPlayOpenNavi(void) {
-    // 在主队列跑。先找 DynamicTool，再找发送方法与开导航的命令，全程 @try，绝不崩。
-    // v0.7.44：诊断文件必写（不管找没找到），含状态与原因，方便回传确认。
-    // v0.7.50：确保拦截已装（%ctor 时类可能还没加载，这里再补装一次）
-    NECarPlayInstallHooks();
-    os_log(gLog, "[CARPLAY] 打开导航投屏（发 0x71）：开始");
-    NSMutableArray<NSString *> *sendLike = [NSMutableArray array];
-    NSMutableArray *commandKeys = [NSMutableArray array];
-    NSMutableDictionary *svcDump = [NSMutableDictionary dictionary];
-    NSMutableDictionary *deepDump = [NSMutableDictionary dictionary];
-    NSString *status = @"ok";
-    NSString *reason = @"";
-    id tool = NECarPlayFindDynamicTool();
-    if (!tool) {
-        status = @"no_tool";
-        reason = @"DynamicTool 单例拿不到（类不存在或单例入口不对）";
-        os_log(gLog, "[CARPLAY] %{public}s", reason.UTF8String);
-        // v0.7.46：先走 NBDynamicModuleService（6.10.13 的 BLE 发送入口），再全量找类
-        BOOL svcOK = NECarPlayProbeService(svcDump);
-        if (svcOK) {
-            status = @"service_found";
-            reason = @"DynamicTool 拿不到，但 NBDynamicModuleService 单例已拿到，见 serviceSendEncodings";
-            // v0.7.49：先深挖正确的发命令姿势（Service 方法/命令表/导航助手），再发
-            NECarPlayDeepProbe(deepDump);
-            // v0.7.47：Service 拿到了，直接实发 0x71（开导航投屏）
-            BOOL sent = NECarPlaySend071();
-            if (sent) { status = @"send_attempted"; reason = @"已调 sendBleData:@(0x71) data:[1]，看仪表是否开导航投屏"; }
-            else { status = @"send_failed"; reason = @"Service 拿到了但发 0x71 调不通"; }
-        }
-        NECarPlayDumpClasses(); // v0.7.45：拿不到就全量找类，看 6.10.13 里改名成什么了
-    } else {
-        // 1. 方法列表：找含 send / write / command 的选择器
-        unsigned int n = 0;
-        Method *ms = class_copyMethodList(object_getClass(tool), &n);
-        if (ms) {
-            for (unsigned int i = 0; i < n; i++) {
-                const char *s = sel_getName(method_getName(ms[i]));
-                if (!s) continue;
-                NSString *name = [NSString stringWithUTF8String:s];
-                NSString *lower = name.lowercaseString;
-                if ([lower containsString:@"send"] || [lower containsString:@"write"] ||
-                    [lower containsString:@"command"]) {
-                    [sendLike addObject:name];
-                    const char *enc = method_getTypeEncoding(ms[i]);
-                    os_log(gLog, "[CARPLAY]   方法 %{public}s 类型 %{public}s",
-                           name.UTF8String, enc ? enc : "?");
-                }
-            }
-            free(ms);
-        }
-        if (sendLike.count == 0) {
-            status = @"no_send_method";
-            reason = @"DynamicTool 上没找到含 send/write/command 的方法";
-            os_log(gLog, "[CARPLAY] %{public}s", reason.UTF8String);
-        }
-        // 2. commandDict 的键：找开导航相关的命令名
-        id cmdDict = nil;
-        unsigned int ivn = 0;
-        Ivar *ivs = class_copyIvarList(object_getClass(tool), &ivn);
-        for (unsigned int i = 0; ivs && i < ivn; i++) {
-            NSString *nm = [NSString stringWithUTF8String:ivar_getName(ivs[i])] ?: @"";
-            if ([nm isEqualToString:@"commandDict"] || [nm isEqualToString:@"deviceCommands"] ||
-                [nm isEqualToString:@"commands"]) {
-                const char *t = ivar_getTypeEncoding(ivs[i]);
-                if (t && t[0] == '@') {
-                    @try { cmdDict = object_getIvar(tool, ivs[i]); } @catch (__unused NSException *e) {}
-                }
-                break;
-            }
-        }
-        if (ivs) free(ivs);
-        if ([cmdDict isKindOfClass:[NSDictionary class]]) {
-            NSArray *keys = [(NSDictionary *)cmdDict allKeys];
-            [commandKeys addObjectsFromArray:keys];
-            os_log(gLog, "[CARPLAY] commandDict 共 %lu 个键", (unsigned long)keys.count);
-            for (id k in keys) {
-                NSString *ks = [k description];
-                NSString *lower = ks.lowercaseString;
-                if ([lower containsString:@"navi"] || [lower containsString:@"cast"] ||
-                    [lower containsString:@"projection"] || [lower containsString:@"screen"] ||
-                    [lower containsString:@"open"]) {
-                    os_log(gLog, "[CARPLAY]   ⭐ 可能的开导航命令：%{public}s", ks.UTF8String);
-                }
-            }
-        } else {
-            if ([status isEqualToString:@"ok"]) { status = @"no_cmd_dict"; reason = @"commandDict 拿不到（不是字典或为空，车可能没连上或 ivar 名变了）"; }
-            os_log(gLog, "[CARPLAY] commandDict 拿不到（不是字典或为空）");
-        }
-    }
-    // 诊断文件：必写一份，方便回传确认
-    @try {
-        NSString *dir = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
-        if (dir) {
-            NSDictionary *dump = @{@"status": status,
-                                   @"reason": reason,
-                                   @"sendLikeMethods": sendLike,
-                                   @"commandKeys": commandKeys,
-                                   @"service": svcDump,
-                                   @"deep": deepDump,
-                                   @"time": [NSDate date].description};
-            NSData *data = [NSJSONSerialization dataWithJSONObject:dump options:NSJSONWritingPrettyPrinted error:nil];
-            if (data) {
-                NSString *path = [dir stringByAppendingPathComponent:@"NECarPlayProbe.json"];
-                BOOL ok = [data writeToFile:path atomically:YES];
-                os_log(gLog, "[CARPLAY] 诊断文件 %{public}s（%{public}s）", ok ? "已写" : "写失败", path.UTF8String);
-            } else {
-                os_log(gLog, "[CARPLAY] 诊断文件 JSON 序列化失败");
-            }
-        } else {
-            os_log(gLog, "[CARPLAY] Documents 目录拿不到");
-        }
-    } @catch (__unused NSException *e) {}
-    // 3. 尝试发一次：只在找到像 sendCommand 的方法时才试，用 NSInvocation 按类型编码传参，@try 保护。
-    //    本版先以诊断为主；若发送方法与命令名都确认，下一版把实发接进来。
-    os_log(gLog, "[CARPLAY] 诊断完成（见 NECarPlayProbe.json 与 [CARPLAY] 日志），实发待确认发送方法后接");
 }
 
 // ---------------- v0.4.0：自动签到（快捷指令的保险） ----------------
@@ -7264,9 +6609,6 @@ static const char NENavGroupKey = 0;    // 设置页：“导航增强”折叠�
 static const char NESignInRecordKey = 0; // 设置页：自动签到记录 label
 static const char NEShareRecordKey = 0; // 设置页：自动分享记录 label（v0.6.6）
 static const char NEELKGroupKey = 0;    // 设置页：“七彩日行灯”折叠容器（v0.7.0）
-static const char NEAutoJumpGroupKey = 0; // 设置页：“自动跳转”折叠容器（v0.7.36）
-static const char NEAutoJumpCarWithinSwitchKey = 0; // 设置页：“自动跳转”里跳转Carwithin 开关（v0.7.42 只剩这一个）
-static const char NECarPlayGroupKey = 0; // 设置页：“CarPlay”折叠容器（v0.7.43）
 static const char NEELKStatusKey = 0;   // 设置页：日行灯状态 label（v0.7.0）
 static const char NEELKControlsKey = 0; // 设置页：日行灯命令控件（未连接时禁用，v0.7.0）
 static const char NEELKBrightnessKey = 0; // 设置页：日行灯亮度值 label（v0.7.0）
@@ -8249,73 +7591,6 @@ static void NECheckSettingsButton(void) {
     [stack addArrangedSubview:[self groupHeader:@"七彩日行灯" tag:2]];
     [stack addArrangedSubview:elkCard];
 
-    // ---- 自动跳转组（默认折叠；v0.7.42 只剩跳转 CarWithin，跳转 NinebotDash 已删）----
-    UIStackView *jumpStack = [UIStackView new];
-    jumpStack.axis = UILayoutConstraintAxisVertical;
-    jumpStack.spacing = 0;
-    UILabel *jumpNote = [UILabel new];
-    jumpNote.text = @"投屏导航开启 3 秒后自动跳到 CarWithin，再过 3 秒清除九号后台（仪表一次只能显示一个源，清后台后 CarWithin 才能显示）。";
-    jumpNote.font = [UIFont systemFontOfSize:13];
-    jumpNote.textColor = [UIColor secondaryLabelColor];
-    jumpNote.numberOfLines = 0;
-    [jumpStack addArrangedSubview:[self ne_footnoteView:jumpNote]];
-    UIView *cwRow = [self switchRow:@"跳转Carwithin" key:@"NEAutoJumpCarWithin" on:NEAutoJumpCarWithinEnabled()];
-    [jumpStack addArrangedSubview:cwRow];
-    for (UIView *v in cwRow.subviews) if ([v isKindOfClass:[UISwitch class]]) objc_setAssociatedObject(self, &NEAutoJumpCarWithinSwitchKey, v, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    [self ne_styleSeparatorsInStack:jumpStack];
-    UIView *jumpCard = [self ne_cardWrappingStack:jumpStack];
-    jumpCard.hidden = YES; // 默认折叠，折叠状态存在卡片上
-    objc_setAssociatedObject(self, &NEAutoJumpGroupKey, jumpCard,
-                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    [stack addArrangedSubview:[self groupHeader:@"自动跳转" tag:3]];
-    [stack addArrangedSubview:jumpCard];
-
-
-    // ---- CarPlay 组（默认折叠；v0.7.43）----
-    UIStackView *carPlayStack = [UIStackView new];
-    carPlayStack.axis = UILayoutConstraintAxisVertical;
-    carPlayStack.spacing = 0;
-    UILabel *carPlayNote = [UILabel new];
-    carPlayNote.text = @"开关开着时，九号 App 连上车后自动发 0x71 打开导航投屏，仪表显示 CarPlay 画面；也可以点下面按钮手动打开一次。";
-    carPlayNote.font = [UIFont systemFontOfSize:13];
-    carPlayNote.textColor = [UIColor secondaryLabelColor];
-    carPlayNote.numberOfLines = 0;
-    [carPlayStack addArrangedSubview:[self ne_footnoteView:carPlayNote]];
-    UIView *cpRow = [self switchRow:@"自动打开导航投屏" key:@"NECarPlayAutoOpenNavi" on:NECarPlayAutoOpenEnabled()];
-    [carPlayStack addArrangedSubview:cpRow];
-    // 手动按钮行：左标题 + 右按钮
-    UIView *cpBtnRow = [UIView new];
-    UILabel *cpBtnLabel = [UILabel new];
-    cpBtnLabel.text = @"手动打开导航投屏";
-    cpBtnLabel.font = [UIFont systemFontOfSize:16];
-    cpBtnLabel.translatesAutoresizingMaskIntoConstraints = NO;
-    UIButton *cpBtn = [UIButton buttonWithType:UIButtonTypeSystem];
-    [cpBtn setTitle:@"打开" forState:UIControlStateNormal];
-    cpBtn.titleLabel.font = [UIFont systemFontOfSize:16 weight:UIFontWeightSemibold];
-    cpBtn.translatesAutoresizingMaskIntoConstraints = NO;
-    [cpBtn addTarget:self action:@selector(carPlayManualOpenTapped:)
-        forControlEvents:UIControlEventTouchUpInside];
-    [cpBtnRow addSubview:cpBtnLabel];
-    [cpBtnRow addSubview:cpBtn];
-    [NSLayoutConstraint activateConstraints:@[
-        [cpBtnLabel.leadingAnchor constraintEqualToAnchor:cpBtnRow.leadingAnchor],
-        [cpBtnLabel.centerYAnchor constraintEqualToAnchor:cpBtnRow.centerYAnchor],
-        [cpBtn.trailingAnchor constraintEqualToAnchor:cpBtnRow.trailingAnchor],
-        [cpBtn.centerYAnchor constraintEqualToAnchor:cpBtnRow.centerYAnchor],
-        [cpBtnRow.heightAnchor constraintEqualToConstant:44]
-    ]];
-    cpBtnRow.tag = 1001;
-    [self ne_addBottomHairlineToRow:cpBtnRow];
-    [carPlayStack addArrangedSubview:cpBtnRow];
-    [self ne_styleSeparatorsInStack:carPlayStack];
-    UIView *carPlayCard = [self ne_cardWrappingStack:carPlayStack];
-    carPlayCard.hidden = YES; // 默认折叠，折叠状态存在卡片上
-    objc_setAssociatedObject(self, &NECarPlayGroupKey, carPlayCard,
-                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    [stack addArrangedSubview:[self groupHeader:@"CarPlay" tag:4]];
-    [stack addArrangedSubview:carPlayCard];
-
-
     // ---- 关于卡（填补底下空白）----
     UIStackView *aboutStack = [UIStackView new];
     aboutStack.axis = UILayoutConstraintAxisVertical;
@@ -8328,7 +7603,7 @@ static void NECheckSettingsButton(void) {
     aboutName.text = @"Ninebot pro+";
     aboutName.font = [UIFont boldSystemFontOfSize:16];
     UILabel *aboutVer = [UILabel new];
-    aboutVer.text = @"0.7.53";
+    aboutVer.text = @"0.7.55";
     aboutVer.font = [UIFont systemFontOfSize:15];
     aboutVer.textColor = [UIColor secondaryLabelColor];
     [aboutTitleRow addArrangedSubview:aboutName];
@@ -8610,7 +7885,7 @@ static void NECheckSettingsButton(void) {
 }
 
 // v0.3.9 追加：折叠分组头（标题 + ▸/▾ 箭头），点一下展开/收起。
-// tag：0 美化娱乐，1 导航增强，2 七彩日行灯，3 自动跳转。折叠状态不持久化，每次进设置页默认都折叠。
+// tag：0 美化娱乐，1 导航增强，2 七彩日行灯。折叠状态不持久化，每次进设置页默认都折叠。
 - (UIButton *)groupHeader:(NSString *)title tag:(NSInteger)tag {
     // v0.7.13：系统按钮点按时会自动把标题色变淡一下（高亮态），看着就是
     // 闪一下。改自定义按钮（不自动变色），Normal/Highlighted 两状态的
@@ -8631,15 +7906,13 @@ static void NECheckSettingsButton(void) {
 - (void)groupHeaderTapped:(UIButton *)sender {
     const char *key = (sender.tag == 0) ? &NEBeautyGroupKey
         : (sender.tag == 1) ? &NENavGroupKey
-        : (sender.tag == 2) ? &NEELKGroupKey
-        : (sender.tag == 3) ? &NEAutoJumpGroupKey : &NECarPlayGroupKey;
+        : &NEELKGroupKey;
     UIView *container = objc_getAssociatedObject(self, key); // 卡片（折叠状态存在卡片上）
     if (!container) return;
     BOOL willShow = container.hidden;
     NSString *title = (sender.tag == 0) ? @"美化娱乐"
         : (sender.tag == 1) ? @"导航增强"
-        : (sender.tag == 2) ? @"七彩日行灯"
-        : (sender.tag == 3) ? @"自动跳转" : @"CarPlay";
+        : @"七彩日行灯";
     [sender setTitle:[NSString stringWithFormat:@"%@ %@", willShow ? @"▾" : @"▸", title]
             forState:UIControlStateNormal];
     // v0.7.19：瞬间切换，不做动画。动画六轮都没修好，改回 0.7.12
@@ -8876,17 +8149,6 @@ static void NECheckSettingsButton(void) {
     if ([key isEqualToString:@"NEAutoShare"] && sw.isOn) NEAutoShareScheduleAfter(1.0);
     // v0.7.0 七彩日行灯：开关管 BLE 管理器的启停（默认关）
     if ([key isEqualToString:@"NEELKEnabled"]) [[NEELKStrip shared] setEnabled:sw.isOn];
-    // v0.7.43 CarPlay：打开开关就尝试发一次 0x71 打开导航投屏
-    if ([key isEqualToString:@"NECarPlayAutoOpenNavi"] && sw.isOn) {
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1 * NSEC_PER_SEC)),
-                       dispatch_get_main_queue(), ^{ NECarPlayOpenNavi(); });
-    }
-}
-
-// v0.7.43 CarPlay：手动打开导航投屏按钮
-- (void)carPlayManualOpenTapped:(UIButton *)sender {
-    (void)sender;
-    NECarPlayOpenNavi();
 }
 
 // 限速行：左边“限速”+ 中间值 + 右边步进器（30–120，每 5 一档）
@@ -9661,11 +8923,6 @@ static void NEProbeStart(void) {
 
     // v0.4.0 自动签到：装 NSURLSession 只读观察钩子（抓 App 自己的 Authorization）
     NEInstallAuthCaptureHookIfNeeded();
-
-    // v0.7.50：装 CarPlay 发送拦截（记 App 自己发 0x71 用的真实参数）
-    // v0.7.51：%ctor 时类可能还没加载，5 秒、15 秒后各重试一次
-    NECarPlayInstallHooks();
-    NECarPlayInstallHooksRetry();
 
     // v0.3.9：有效期 9999 / 五个自定义显示项——开关开着就装 UILabel 钩子；主页已选自定义图就装图片钩子
     gValidity9999 = NEValidity9999();
